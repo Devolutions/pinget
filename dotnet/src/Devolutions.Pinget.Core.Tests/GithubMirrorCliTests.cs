@@ -107,10 +107,19 @@ public sealed class GithubMirrorCliTests
             var result = RunWithoutPackageMatch(command, mirrorArguments);
             var output = $"{result.Stdout}\n{result.Stderr}";
             Assert.DoesNotContain("Unrecognized command or argument", output, StringComparison.Ordinal);
-            var expectedNoMatch = string.Equals(command, "upgrade", StringComparison.Ordinal)
-                ? "No applicable upgrade found."
-                : "Source 'pinget-github-mirror-no-such-source' not found.";
-            Assert.Contains(expectedNoMatch, output, StringComparison.Ordinal);
+            if (string.Equals(command, "upgrade", StringComparison.Ordinal))
+            {
+                Assert.Equal(0, result.ExitCode);
+                // The isolated app root has no Homebrew packages to upgrade off Windows.
+                var expected = OperatingSystem.IsWindows()
+                    ? "No applicable upgrade found."
+                    : "Upgrading packages is not supported on this platform";
+                Assert.Contains(expected, output, StringComparison.Ordinal);
+            }
+            else
+            {
+                Assert.Contains("Source 'pinget-github-mirror-no-such-source' not found.", output, StringComparison.Ordinal);
+            }
         }
     }
 

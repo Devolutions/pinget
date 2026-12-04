@@ -57,14 +57,20 @@ fn assert_mirror_option_is_parsed(command: &str) {
             !combined.contains("unexpected argument '--github-mirror"),
             "`{command}` rejected the mirror option:\n{combined}"
         );
-        let expected_no_match = if command == "upgrade" {
-            "No applicable upgrade found."
+        let expected = if command == "upgrade" {
+            assert!(output.status.success(), "`{command}` failed:\n{combined}");
+            // The isolated app root has no Homebrew packages to upgrade off Windows.
+            if cfg!(windows) {
+                "No applicable upgrade found."
+            } else {
+                "Upgrading packages is not supported on this platform"
+            }
         } else {
             "source 'pinget-github-mirror-no-such-source' was not configured"
         };
         assert!(
-            combined.contains(expected_no_match),
-            "`{command}` did not reach the isolated no-match result `{expected_no_match}`:\n{combined}"
+            combined.contains(expected),
+            "`{command}` did not reach the expected command result `{expected}`:\n{combined}"
         );
     }
 }
