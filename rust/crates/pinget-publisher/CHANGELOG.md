@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1](https://github.com/Devolutions/pinget/compare/pinget-publisher-v0.15.0...pinget-publisher-v0.15.1) - 2026-12-04
+
+### Other
+
+- updated the following local packages: pinget-core
+
 ## [0.15.0](https://github.com/Devolutions/pinget/releases/tag/pinget-publisher-v0.15.0) - 2026-12-04
 
 ### Added
