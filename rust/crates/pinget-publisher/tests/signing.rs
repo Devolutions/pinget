@@ -432,14 +432,14 @@ fn sign_msix_validates_options_redacts_secrets_and_supports_portable_cert_store(
     let store_dir = temp.path.join("cert-store");
     let my_store = store_dir.join("CurrentUser").join("MY");
     fs::create_dir_all(&my_store).expect("create store dir");
-    let sha1 = pki.leaf.summary.thumbprint_sha1.to_ascii_lowercase();
+    let sha1 = pki.leaf.summary.thumbprint_sha1.to_ascii_uppercase();
     fs::write(my_store.join(format!("{sha1}.der")), &pki.leaf.cert_der).expect("write store cert");
     fs::write(my_store.join(format!("{sha1}.key")), &pki.leaf.private_key_pem).expect("write store key");
 
     let sign_report = sign_msix(
         &target,
         &SigningOptions {
-            cert_sha1: Some(sha1),
+            cert_sha1: Some(sha1.to_ascii_lowercase()),
             cert_store_dir: Some(store_dir),
             digest: Some("sha256".to_owned()),
             ..Default::default()

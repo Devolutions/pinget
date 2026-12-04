@@ -206,7 +206,7 @@ do not return a success report):
 | `repository diff` | `lastBuildId`, `published`, `added`, `changed`, `removed` |
 | `repository status` | `lastBuildId`, `lastPublishedBuildId`, `buildCount`, `lastBuildTimestamp` |
 | `repository verify` / successful `repository publish` | `valid`, `subject`, `artifactCount`, `buildId` |
-| `repository doctor` | `operatingSystem`, `psignToolPath`, `nativeMsZipAvailable` |
+| `repository doctor` | `operatingSystem`, `psignToolPath`, `signatureVerificationBackend`, `codeSigningBackend`, `signedPublishAvailable`, `builtInSigningAvailable`, `nativeMsZipAvailable` |
 
 `doctor.operatingSystem` is informational and is intentionally not compared
 between platforms/implementations. `snapshotDirectory` is absolute. Build

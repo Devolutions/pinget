@@ -3,6 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(windows)]
 use psign_core::artifact_signing::{ArtifactSigningCertificateKind, artifact_signing_identity_from_cert_bytes};
 use psign_core::trust_verify_msix::{
     MsixPinVerifyOptions, MsixRecommendedPin, verify_msix_for_pinning, verify_msix_signature_without_trust,
@@ -157,6 +158,8 @@ pub(super) fn verify_msix(path: &Path, source: &SourceRecord) -> Result<Vec<u8>>
 }
 
 pub(super) fn verify_source_msix(path: &Path, bytes: &[u8], source: &SourceRecord) -> Result<Vec<u8>> {
+    #[cfg(not(windows))]
+    let _ = path;
     let is_homebrew = source.kind == SourceKind::HomebrewPreIndexed;
     let label = if is_homebrew { "Homebrew source" } else { "source" };
     let expected_publisher = source.publisher.as_deref().filter(|value| !value.trim().is_empty());
@@ -232,6 +235,8 @@ pub(super) fn inspect_and_verify_for_auto_pin(
     expected_publisher: Option<&str>,
     trusted_ca: &[String],
 ) -> Result<VerifiedAutoPinMsix> {
+    #[cfg(not(windows))]
+    let _ = path;
     let is_homebrew = kind == SourceKind::HomebrewPreIndexed;
     let label = if is_homebrew { "Homebrew source" } else { "source" };
     let manifest = {
