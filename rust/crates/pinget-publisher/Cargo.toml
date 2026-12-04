@@ -1,6 +1,6 @@
 [package]
 name = "pinget-publisher"
-version = "0.15.0"
+version = "0.15.1"
 edition = "2024"
 description = "Native WinGet v2 preindexed source publisher for Pinget"
 license = "MIT"
@@ -15,7 +15,7 @@ base64 = "0.22"
 chrono = { version = "0.4.44", features = ["serde"] }
 flate2 = "1.1.9"
 quick-xml = "0.38"
-pinget-core = { version = "0.15.1", path = "../pinget-core" }
+pinget-core = { version = "0.15.2", path = "../pinget-core" }
 psign-core.workspace = true
 psign-signing = { workspace = true, features = ["azure-kv", "artifact-signing"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
