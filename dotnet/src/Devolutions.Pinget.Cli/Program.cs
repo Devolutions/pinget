@@ -237,6 +237,7 @@ var uCustomOpt = new Option<string?>("--custom", "Additional installer switches"
 var uOverrideOpt = new Option<string?>("--override", "Override installer arguments");
 var uLocationOpt = new Option<string?>("--location", "Install location"); uLocationOpt.AddAlias("-l");
 var uIgnoreSecurityHashOpt = new Option<bool>("--ignore-security-hash", "Ignore installer hash mismatches");
+var uGithubMirrorOpt = new Option<string?>("--github-mirror", "Mirror GitHub release downloads using this URL prefix");
 var uSkipDependenciesOpt = new Option<bool>("--skip-dependencies", "Skip package dependencies");
 var uDependencySourceOpt = new Option<string?>("--dependency-source", "Source to use when resolving dependencies");
 var uAcceptPkgAgreementsOpt = new Option<bool>("--accept-package-agreements", "Accept package agreements");
@@ -244,7 +245,7 @@ var uForceOpt = new Option<bool>("--force", "Force install behavior");
 var uUninstallPreviousOpt = new Option<bool>("--uninstall-previous", "Uninstall previous versions before installing");
 var uSilentOpt = new Option<bool>("--silent", "Silent install"); uSilentOpt.AddAlias("-h");
 var uInteractiveOpt = new Option<bool>("--interactive", "Interactive install"); uInteractiveOpt.AddAlias("-i");
-foreach (var o in new Option[] { uqOpt, uidOpt, unOpt, umOpt, usOpt, ueOpt, ucOpt, uvOpt, uManifestOpt, uLocaleOpt, uTypeOpt, uArchOpt, uPlatformOpt, uOsVersionOpt, uScopeOpt, uUnknownOpt, uPinnedOpt, uAllOpt, uLogOpt, uCustomOpt, uOverrideOpt, uLocationOpt, uIgnoreSecurityHashOpt, uSkipDependenciesOpt, uDependencySourceOpt, uAcceptPkgAgreementsOpt, uForceOpt, uUninstallPreviousOpt, uSilentOpt, uInteractiveOpt })
+foreach (var o in new Option[] { uqOpt, uidOpt, unOpt, umOpt, usOpt, ueOpt, ucOpt, uvOpt, uManifestOpt, uLocaleOpt, uTypeOpt, uArchOpt, uPlatformOpt, uOsVersionOpt, uScopeOpt, uUnknownOpt, uPinnedOpt, uAllOpt, uLogOpt, uCustomOpt, uOverrideOpt, uLocationOpt, uIgnoreSecurityHashOpt, uGithubMirrorOpt, uSkipDependenciesOpt, uDependencySourceOpt, uAcceptPkgAgreementsOpt, uForceOpt, uUninstallPreviousOpt, uSilentOpt, uInteractiveOpt })
     upgradeCommand.AddOption(o);
 upgradeCommand.AddArgument(uArg);
 
@@ -330,7 +331,8 @@ upgradeCommand.SetHandler((ctx) =>
         ctx.ParseResult.GetValueForOption(uUninstallPreviousOpt),
         ctx.ParseResult.GetValueForOption(uIgnoreSecurityHashOpt),
         ctx.ParseResult.GetValueForOption(uDependencySourceOpt),
-        false);
+        false,
+        githubMirror: ctx.ParseResult.GetValueForOption(uGithubMirrorOpt));
 
     if (!doInstall)
     {
@@ -894,10 +896,11 @@ var dlPlatformOpt = new Option<string?>("--platform", "Target platform");
 var dlOsVersionOpt = new Option<string?>("--os-version", "Target OS version");
 var dlScopeOpt = new Option<string?>("--scope", "Install scope");
 var dlIgnoreSecurityHashOpt = new Option<bool>("--ignore-security-hash", "Ignore installer hash mismatches");
+var dlGithubMirrorOpt = new Option<string?>("--github-mirror", "Mirror GitHub release downloads using this URL prefix");
 var dlSkipDependenciesOpt = new Option<bool>("--skip-dependencies", "Skip package dependencies");
 var dlAcceptPkgAgreementsOpt = new Option<bool>("--accept-package-agreements", "Accept package agreements");
 downloadCommand.AddArgument(dlArg);
-foreach (var o in new Option[] { dlqOpt, dlidOpt, dlnOpt, dlmOpt, dlsOpt, dleOpt, dlvOpt, dlDirOpt, dlManifestOpt, dlLocaleOpt, dlTypeOpt, dlArchOpt, dlPlatformOpt, dlOsVersionOpt, dlScopeOpt, dlIgnoreSecurityHashOpt, dlSkipDependenciesOpt, dlAcceptPkgAgreementsOpt }) downloadCommand.AddOption(o);
+foreach (var o in new Option[] { dlqOpt, dlidOpt, dlnOpt, dlmOpt, dlsOpt, dleOpt, dlvOpt, dlDirOpt, dlManifestOpt, dlLocaleOpt, dlTypeOpt, dlArchOpt, dlPlatformOpt, dlOsVersionOpt, dlScopeOpt, dlIgnoreSecurityHashOpt, dlGithubMirrorOpt, dlSkipDependenciesOpt, dlAcceptPkgAgreementsOpt }) downloadCommand.AddOption(o);
 
 downloadCommand.SetHandler((ctx) =>
 {
@@ -937,7 +940,8 @@ downloadCommand.SetHandler((ctx) =>
         false,
         ctx.ParseResult.GetValueForOption(dlIgnoreSecurityHashOpt),
         null,
-        false);
+        false,
+        githubMirror: ctx.ParseResult.GetValueForOption(dlGithubMirrorOpt));
     var result = repo.DownloadInstaller(request, dir);
     Console.WriteLine($"Downloaded {result.Manifest.Name} v{result.Manifest.Version}");
     Console.WriteLine($"  Installer: {result.InstallerPath}");
@@ -1134,6 +1138,7 @@ var icustomOpt = new Option<string?>("--custom", "Additional installer switches"
 var ioverrideOpt = new Option<string?>("--override", "Override installer arguments");
 var ilocationOpt = new Option<string?>("--location", "Install location"); ilocationOpt.AddAlias("-l");
 var iignoreSecurityHashOpt = new Option<bool>("--ignore-security-hash", "Ignore installer hash mismatches");
+var iGithubMirrorOpt = new Option<string?>("--github-mirror", "Mirror GitHub release downloads using this URL prefix");
 var iskipDepsOpt = new Option<bool>("--skip-dependencies", "Skip package dependencies");
 var idepsOnlyOpt = new Option<bool>("--dependencies-only", "Install dependencies only"); idepsOnlyOpt.AddAlias("--dependencies");
 var idependencySourceOpt = new Option<string?>("--dependency-source", "Source to use when resolving dependencies");
@@ -1145,7 +1150,7 @@ var iuninstallPreviousOpt = new Option<bool>("--uninstall-previous", "Uninstall 
 var iSilentOpt = new Option<bool>("--silent", "Silent install"); iSilentOpt.AddAlias("-h");
 var iInteractiveOpt = new Option<bool>("--interactive", "Interactive install"); iInteractiveOpt.AddAlias("-i");
 installCommand.AddArgument(iArg);
-foreach (var o in new Option[] { iqOpt, iidOpt, inameOpt, imonikerOpt, isrcOpt, ieOpt, ivOpt, ichannelOpt, ilocaleOpt, itypeOpt, iarchOpt, iplatformOpt, iosVersionOpt, iscopeOpt, imanifestOpt, ilogOpt, icustomOpt, ioverrideOpt, ilocationOpt, iignoreSecurityHashOpt, iskipDepsOpt, idepsOnlyOpt, idependencySourceOpt, iacceptPkgAgreementsOpt, inoUpgradeOpt, iforceOpt, irenameOpt, iuninstallPreviousOpt, iSilentOpt, iInteractiveOpt }) installCommand.AddOption(o);
+foreach (var o in new Option[] { iqOpt, iidOpt, inameOpt, imonikerOpt, isrcOpt, ieOpt, ivOpt, ichannelOpt, ilocaleOpt, itypeOpt, iarchOpt, iplatformOpt, iosVersionOpt, iscopeOpt, imanifestOpt, ilogOpt, icustomOpt, ioverrideOpt, ilocationOpt, iignoreSecurityHashOpt, iGithubMirrorOpt, iskipDepsOpt, idepsOnlyOpt, idependencySourceOpt, iacceptPkgAgreementsOpt, inoUpgradeOpt, iforceOpt, irenameOpt, iuninstallPreviousOpt, iSilentOpt, iInteractiveOpt }) installCommand.AddOption(o);
 // WinGet exclusive set DependenciesConflict.
 installCommand.AddValidator(result =>
 {
@@ -1194,7 +1199,8 @@ installCommand.SetHandler((ctx) =>
         ctx.ParseResult.GetValueForOption(iuninstallPreviousOpt),
         ctx.ParseResult.GetValueForOption(iignoreSecurityHashOpt),
         ctx.ParseResult.GetValueForOption(idependencySourceOpt),
-        ctx.ParseResult.GetValueForOption(inoUpgradeOpt)));
+        ctx.ParseResult.GetValueForOption(inoUpgradeOpt),
+        githubMirror: ctx.ParseResult.GetValueForOption(iGithubMirrorOpt)));
     ctx.ExitCode = PrintPackageActionResult(result, "install", "installed");
 });
 
@@ -1989,7 +1995,8 @@ static InstallRequest CreateInstallRequest(
     bool uninstallPrevious,
     bool ignoreSecurityHash,
     string? dependencySource,
-    bool noUpgrade) =>
+    bool noUpgrade,
+    string? githubMirror = null) =>
     new()
     {
         Query = query,
@@ -2006,6 +2013,7 @@ static InstallRequest CreateInstallRequest(
         Rename = rename,
         UninstallPrevious = uninstallPrevious,
         IgnoreSecurityHash = ignoreSecurityHash,
+        GithubMirror = githubMirror,
         DependencySource = dependencySource,
         NoUpgrade = noUpgrade,
     };

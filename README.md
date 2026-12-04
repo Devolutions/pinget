@@ -75,6 +75,9 @@ pinget search Devolutions --manifests --output yaml
 # Download installers without installing them.
 pinget download --id Devolutions.RemoteDesktopManager --download-directory .\downloads
 
+# Route GitHub release installers through an HTTPS mirror.
+pinget download --id Kitware.CMake --github-mirror https://mirror.example
+
 # Query installed packages and available upgrades.
 pinget list Devolutions
 pinget upgrade
@@ -83,6 +86,12 @@ pinget upgrade
 pinget install --id Devolutions.MsRdpEx --scope user --silent
 pinget uninstall --id Devolutions.MsRdpEx --silent
 ```
+
+`--github-mirror` is also available on `install` and `upgrade`. It rewrites
+only HTTPS GitHub release-asset URLs; the manifest URL and installer filename
+remain unchanged. Mirrored downloads require the manifest SHA-256 and cannot be
+combined with `--ignore-security-hash`. Pass an HTTPS URL prefix without
+credentials, query, or fragment; the original GitHub URL is appended to it.
 
 Portable installs honor `--scope user` and `--scope machine`; upgrades retain
 the installed scope unless another scope is requested. User-scoped packages

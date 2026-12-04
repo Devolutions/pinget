@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod github_mirror_tests;
 mod homebrew_bottle;
 mod homebrew_keg;
 mod homebrew_source;
@@ -923,6 +925,7 @@ pub struct InstallRequest {
     pub rename: Option<String>,
     pub uninstall_previous: bool,
     pub ignore_security_hash: bool,
+    pub github_mirror: Option<String>,
     pub dependency_source: Option<String>,
     pub no_upgrade: bool,
 }
@@ -944,6 +947,7 @@ impl InstallRequest {
             rename: None,
             uninstall_previous: false,
             ignore_security_hash: false,
+            github_mirror: None,
             dependency_source: None,
             no_upgrade: false,
         }
@@ -3107,13 +3111,19 @@ impl Repository {
             .unwrap_or("exe")
             .to_ascii_lowercase();
         let expected_hash = installer_expected_hash(installer, request.ignore_security_hash)?;
+        let download_url = effective_installer_download_url(
+            url,
+            request.github_mirror.as_deref(),
+            expected_hash,
+            request.ignore_security_hash,
+        )?;
 
         let filename = installer_download_file_name(url, rename, &installer_type, manifest)?;
         fs::create_dir_all(download_dir)?;
         let dest = download_dir.join(filename);
 
         self.emit_install_progress(InstallProgress::DownloadingInstaller {
-            url: url.to_owned(),
+            url: download_url.clone(),
             path: dest.clone(),
         });
         let trusted_ca = if manifest.homebrew.is_some() && request.manifest_path.is_none() {
@@ -3122,7 +3132,7 @@ impl Repository {
         } else {
             Vec::new()
         };
-        let actual_hash = download_installer_to_file(&self.user_agent, url, &dest, &trusted_ca)?;
+        let actual_hash = download_installer_to_file(&self.user_agent, &download_url, &dest, &trusted_ca)?;
 
         self.emit_install_progress(InstallProgress::VerifyingInstaller { path: dest.clone() });
         if let Some(expected_hash) = expected_hash
@@ -3686,6 +3696,7 @@ impl Repository {
         dependency_request.accept_package_agreements = request.accept_package_agreements;
         dependency_request.no_upgrade = true;
         dependency_request.ignore_security_hash = request.ignore_security_hash;
+        dependency_request.github_mirror = request.github_mirror.clone();
         dependency_request.dependency_source = request.dependency_source.clone();
         dependency_request
     }
@@ -3757,6 +3768,7 @@ impl Repository {
             rename: None,
             uninstall_previous: false,
             ignore_security_hash: request.ignore_security_hash,
+            github_mirror: None,
             dependency_source: None,
             no_upgrade: false,
         }
@@ -13100,6 +13112,71 @@ fn with_installer_extension(name: String, installer_type: &str) -> String {
 }
 
 const MISSING_INSTALLER_HASH_ERROR: &str = "The manifest does not provide an InstallerSha256 for this installer; use --ignore-security-hash to install it anyway.";
+const GITHUB_MIRROR_HASH_OVERRIDE_ERROR: &str =
+    "--github-mirror cannot be combined with --ignore-security-hash for GitHub release downloads.";
+
+fn effective_installer_download_url(
+    url: &str,
+    github_mirror: Option<&str>,
+    expected_hash: Option<&str>,
+    ignore_security_hash: bool,
+) -> Result<String> {
+    let Some(mirrored_url) = github_mirror_url(github_mirror, url)? else {
+        return Ok(url.to_owned());
+    };
+
+    if ignore_security_hash {
+        bail!(GITHUB_MIRROR_HASH_OVERRIDE_ERROR);
+    }
+    if expected_hash.is_none() {
+        bail!(MISSING_INSTALLER_HASH_ERROR);
+    }
+
+    Ok(mirrored_url)
+}
+
+fn github_mirror_url(github_mirror: Option<&str>, installer_url: &str) -> Result<Option<String>> {
+    let Some(github_mirror) = github_mirror else {
+        return Ok(None);
+    };
+    let mirror = reqwest::Url::parse(github_mirror).context("--github-mirror must be an absolute HTTPS URL prefix")?;
+    if mirror.scheme() != "https"
+        || mirror.host_str().is_none()
+        || !mirror.username().is_empty()
+        || mirror.password().is_some()
+        || mirror.query().is_some()
+        || mirror.fragment().is_some()
+    {
+        bail!("--github-mirror must be an HTTPS URL prefix without credentials, query, or fragment");
+    }
+
+    let installer = reqwest::Url::parse(installer_url).context("invalid installer URL")?;
+    if installer.scheme() != "https"
+        || !installer
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("github.com"))
+        || !installer.username().is_empty()
+        || installer.password().is_some()
+    {
+        return Ok(None);
+    }
+
+    let path_segments: Vec<_> = installer.path().split('/').collect();
+    if path_segments.len() < 7
+        || !path_segments[1..3].iter().all(|segment| !segment.is_empty())
+        || path_segments[3] != "releases"
+        || path_segments[4] != "download"
+        || !path_segments[5..].iter().all(|segment| !segment.is_empty())
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(format!(
+        "{}/{}",
+        github_mirror.trim_end_matches('/'),
+        installer_url
+    )))
+}
 
 /// Returns the hash the downloaded installer must match, or `None` when no
 /// verification applies (the user overrode it, or an msstore installer has no

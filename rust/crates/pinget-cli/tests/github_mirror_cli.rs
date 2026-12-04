@@ -9,14 +9,14 @@ fn run_help(command: &str) -> Output {
 }
 
 fn run_without_a_package_match(command: &str, mirror_arguments: &[&str]) -> Output {
-    let app_root = std::env::temp_dir().join(format!(
-        "pinget-github-mirror-{}-{command}",
-        std::process::id()
-    ));
+    let app_root = std::env::temp_dir().join(format!("pinget-github-mirror-{}-{command}", std::process::id()));
     fs::create_dir_all(&app_root).expect("create isolated Pinget app root");
 
     let mut process = Command::new(env!("CARGO_BIN_EXE_pinget"));
-    process.arg(command).args(mirror_arguments).env("PINGET_APPROOT", &app_root);
+    process
+        .arg(command)
+        .args(mirror_arguments)
+        .env("PINGET_APPROOT", &app_root);
     if command == "upgrade" {
         process.args(["--all", "--source", "pinget-github-mirror-no-such-source"]);
     } else {

@@ -1239,6 +1239,11 @@ public class Repository : IDisposable
         var url = installer.Url ?? throw new InvalidOperationException("Installer has no URL");
         var installerType = (installer.InstallerType ?? "exe").ToLowerInvariant();
         var expectedHash = GetInstallerExpectedHash(installer, request.IgnoreSecurityHash);
+        var downloadUrl = EffectiveInstallerDownloadUrl(
+            url,
+            request.GithubMirror,
+            expectedHash,
+            request.IgnoreSecurityHash);
 
         var filename = InstallerDownloadFileName(url, rename, installerType, manifest);
         Directory.CreateDirectory(downloadDir);
@@ -1246,7 +1251,7 @@ public class Repository : IDisposable
 
         var client = downloadClient ??
             (manifest.Homebrew is not null && request.ManifestPath is null ? _homebrewClient : _client);
-        var actualHash = DownloadInstallerToFile(url, dest, client);
+        var actualHash = DownloadInstallerToFile(downloadUrl, dest, client);
 
         if (expectedHash is not null &&
             !actualHash.Equals(expectedHash, StringComparison.OrdinalIgnoreCase) &&
@@ -1275,6 +1280,61 @@ public class Repository : IDisposable
         if (string.Equals(installer.InstallerType, "msstore", StringComparison.OrdinalIgnoreCase))
             return null;
         throw new InvalidOperationException(MissingInstallerHashError);
+    }
+
+    internal const string GithubMirrorHashOverrideError =
+        "--github-mirror cannot be combined with --ignore-security-hash for GitHub release downloads.";
+
+    internal static string EffectiveInstallerDownloadUrl(
+        string url,
+        string? githubMirror,
+        string? expectedHash,
+        bool ignoreSecurityHash)
+    {
+        var mirroredUrl = GithubMirrorUrl(githubMirror, url);
+        if (mirroredUrl is null)
+            return url;
+        if (ignoreSecurityHash)
+            throw new InvalidOperationException(GithubMirrorHashOverrideError);
+        if (string.IsNullOrWhiteSpace(expectedHash))
+            throw new InvalidOperationException(MissingInstallerHashError);
+        return mirroredUrl;
+    }
+
+    internal static string? GithubMirrorUrl(string? githubMirror, string installerUrl)
+    {
+        if (githubMirror is null)
+            return null;
+        if (!Uri.TryCreate(githubMirror, UriKind.Absolute, out var mirror) ||
+            mirror.Scheme != Uri.UriSchemeHttps ||
+            string.IsNullOrEmpty(mirror.Host) ||
+            !string.IsNullOrEmpty(mirror.UserInfo) ||
+            !string.IsNullOrEmpty(mirror.Query) ||
+            !string.IsNullOrEmpty(mirror.Fragment))
+        {
+            throw new InvalidOperationException("--github-mirror must be an HTTPS URL prefix without credentials, query, or fragment.");
+        }
+
+        if (!Uri.TryCreate(installerUrl, UriKind.Absolute, out var installer) ||
+            installer.Scheme != Uri.UriSchemeHttps ||
+            !string.Equals(installer.Host, "github.com", StringComparison.OrdinalIgnoreCase) ||
+            !string.IsNullOrEmpty(installer.UserInfo))
+        {
+            return null;
+        }
+
+        var segments = installer.AbsolutePath.Split('/');
+        if (segments.Length < 7 ||
+            string.IsNullOrEmpty(segments[1]) ||
+            string.IsNullOrEmpty(segments[2]) ||
+            !string.Equals(segments[3], "releases", StringComparison.Ordinal) ||
+            !string.Equals(segments[4], "download", StringComparison.Ordinal) ||
+            segments.Skip(5).Any(string.IsNullOrEmpty))
+        {
+            return null;
+        }
+
+        return $"{githubMirror.TrimEnd('/')}/{installerUrl}";
     }
 
     private const int MaxInstallerFileNameLength = 200;
@@ -2203,6 +2263,7 @@ public class Repository : IDisposable
         AcceptPackageAgreements = request.AcceptPackageAgreements,
         NoUpgrade = true,
         IgnoreSecurityHash = request.IgnoreSecurityHash,
+        GithubMirror = request.GithubMirror,
         DependencySource = request.DependencySource,
     };
 

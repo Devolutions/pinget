@@ -598,6 +598,7 @@ public record InstallRequest
     public string? Rename { get; init; }
     public bool UninstallPrevious { get; init; }
     public bool IgnoreSecurityHash { get; init; }
+    public string? GithubMirror { get; init; }
     public string? DependencySource { get; init; }
     public bool NoUpgrade { get; init; }
     public string? Scope { get; init; }
