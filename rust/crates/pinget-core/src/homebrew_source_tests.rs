@@ -95,7 +95,7 @@ fn source_registration_rejects_secret_or_ambiguous_urls() {
 }
 
 #[test]
-fn msix_verification_requires_a_present_psign_tool() {
+fn msix_verification_rejects_invalid_signatures_without_an_external_tool() {
     let directory = temporary_directory();
     let package_path = directory.join("brew.msix");
     let file = fs::File::create(&package_path).expect("create fake MSIX");
@@ -129,11 +129,110 @@ fn msix_verification_requires_a_present_psign_tool() {
         last_modified: None,
         publisher: Some("CN=Pinget Homebrew Source".to_owned()),
         trusted_ca: Vec::new(),
+        cert_thumbprints: Vec::new(),
+        artifact_signing_publisher_ids: Vec::new(),
     };
-    let missing_tool = directory.join("missing-psign-tool");
-    let error = homebrew_source::verify_msix(&package_path, &source, Some(&missing_tool))
-        .expect_err("missing verifier must fail");
-    assert!(error.to_string().contains("psign-tool does not exist"));
+    let error =
+        homebrew_source::verify_msix(&package_path, &source).expect_err("invalid signature must fail in-process");
+    assert!(
+        error.to_string().contains("MSIX signature verification failed"),
+        "{error:#}"
+    );
 
+    fs::remove_dir_all(directory).expect("remove test directory");
+}
+
+fn signature_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/fixtures/signatures")
+        .join(name)
+}
+
+fn signed_fixture_source(trusted_ca: &str) -> super::SourceRecord {
+    super::SourceRecord {
+        name: "homebrew".to_owned(),
+        kind: SourceKind::HomebrewPreIndexed,
+        arg: "https://packages.example.test/brew".to_owned(),
+        identifier: "homebrew".to_owned(),
+        trust_level: "Trusted".to_owned(),
+        explicit: false,
+        priority: 0,
+        last_update: None,
+        source_version: None,
+        etag: None,
+        last_modified: None,
+        publisher: Some("CN=Pinget Signer".to_owned()),
+        trusted_ca: vec![signature_fixture(trusted_ca).to_string_lossy().into_owned()],
+        cert_thumbprints: Vec::new(),
+        artifact_signing_publisher_ids: Vec::new(),
+    }
+}
+
+#[test]
+fn msix_verification_accepts_trusted_and_validly_timestamped_fixtures() {
+    for name in ["signed.msix", "expired-timestamped.msix"] {
+        let index = homebrew_source::verify_msix(&signature_fixture(name), &signed_fixture_source("root.cer"))
+            .unwrap_or_else(|error| panic!("{name} should verify: {error:#}"));
+        assert!(index.starts_with(b"SQLite format 3"), "{name} index payload");
+    }
+}
+
+#[test]
+fn msix_verification_rejects_expired_signers_without_trusted_timestamps() {
+    for name in [
+        "expired.msix",
+        "expired-invalid-timestamp.msix",
+        "expired-untrusted-timestamp.msix",
+        "expired-signing-time-only.msix",
+    ] {
+        homebrew_source::verify_msix(&signature_fixture(name), &signed_fixture_source("root.cer")).expect_err(name);
+    }
+}
+
+#[test]
+fn msix_verification_rejects_wrong_publisher_missing_eku_and_untrusted_root() {
+    let mut wrong_publisher = signed_fixture_source("root.cer");
+    wrong_publisher.publisher = Some("CN=Other".to_owned());
+    let error = homebrew_source::verify_msix(&signature_fixture("signed.msix"), &wrong_publisher)
+        .expect_err("publisher mismatch");
+    assert!(error.to_string().contains("publisher mismatch"), "{error:#}");
+
+    homebrew_source::verify_msix(
+        &signature_fixture("no-code-signing-eku.msix"),
+        &signed_fixture_source("root.cer"),
+    )
+    .expect_err("missing Code Signing EKU");
+
+    let error = homebrew_source::verify_msix(
+        &signature_fixture("signed.msix"),
+        &signed_fixture_source("unrelated-root.cer"),
+    )
+    .expect_err("untrusted root");
+    assert!(error.to_string().contains("trust verification failed"), "{error:#}");
+}
+
+#[test]
+fn msix_verification_rejects_tampered_index_payload() {
+    let directory = temporary_directory();
+    let package_path = directory.join("tampered.msix");
+    let mut source = zip::ZipArchive::new(fs::File::open(signature_fixture("signed.msix")).expect("open fixture"))
+        .expect("read fixture");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&package_path).expect("create tampered package"));
+    for index in 0..source.len() {
+        let entry = source.by_index(index).expect("fixture entry");
+        if entry.name() == "Public/index.db" {
+            let name = entry.name().to_owned();
+            drop(entry);
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("start tampered index");
+            std::io::Write::write_all(&mut writer, b"SQLite format 3\0tampered").expect("write tampered index");
+        } else {
+            writer.raw_copy_file(entry).expect("copy fixture entry");
+        }
+    }
+    writer.finish().expect("finish tampered package");
+
+    homebrew_source::verify_msix(&package_path, &signed_fixture_source("root.cer")).expect_err("tampered payload");
     fs::remove_dir_all(directory).expect("remove test directory");
 }

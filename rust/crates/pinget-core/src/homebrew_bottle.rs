@@ -137,15 +137,23 @@ pub(crate) fn extract(archive: &Path, destination: &Path, formula: &str, version
     }
     for (_, path, link, _) in links.iter().filter(|(_, _, _, hard)| !*hard) {
         fs::create_dir_all(path.parent().context("Bottle link has no parent")?)?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(link, path)?;
-        #[cfg(not(unix))]
-        bail!("Native bottle installation requires Linux or macOS");
+        create_symlink(link, path)?;
     }
     if files.is_empty() {
         bail!("Bottle contains no files");
     }
     Ok(files)
+}
+
+#[cfg(unix)]
+pub(crate) fn create_symlink(target: &Path, path: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, path)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_symlink(_target: &Path, _path: &Path) -> Result<()> {
+    bail!("Native bottle installation requires Linux or macOS")
 }
 
 fn resolve_link_target(

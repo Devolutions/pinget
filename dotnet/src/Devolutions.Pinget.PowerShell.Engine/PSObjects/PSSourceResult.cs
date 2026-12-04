@@ -14,6 +14,10 @@ public sealed class PSSourceResult
 
     public string[] TrustedCa { get; init; } = [];
 
+    public string[] CertThumbprints { get; init; } = [];
+
+    public string[] ArtifactSigningPublisherIds { get; init; } = [];
+
     public bool Explicit { get; init; }
 
     public int Priority { get; init; }

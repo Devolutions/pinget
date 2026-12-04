@@ -8,6 +8,9 @@
     <RootNamespace>Devolutions.Pinget.Core.Tests</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="..\..\..\tests\fixtures\signatures\*" Link="Fixtures\Signatures\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.*" />
     <PackageReference Include="xunit" Version="2.*" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.*" />

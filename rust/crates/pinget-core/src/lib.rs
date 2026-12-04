@@ -15,6 +15,8 @@ mod review_a_tests;
 #[cfg(test)]
 mod review_c_tests;
 #[cfg(test)]
+mod source_pinning_tests;
+#[cfg(test)]
 mod wave10_tests;
 #[cfg(test)]
 mod wave11_tests;
@@ -224,11 +226,90 @@ pub struct SourceRecord {
     pub publisher: Option<String>,
     #[serde(default)]
     pub trusted_ca: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cert_thumbprints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_signing_publisher_ids: Vec<String>,
+}
+
+impl SourceRecord {
+    /// Returns true if any MSIX code-signing verification or pinning configuration is set on this source.
+    #[must_use]
+    pub fn has_signing_pins(&self) -> bool {
+        !self.cert_thumbprints.is_empty()
+            || !self.artifact_signing_publisher_ids.is_empty()
+            || self.publisher.as_deref().is_some_and(|value| !value.trim().is_empty())
+            || !self.trusted_ca.is_empty()
+    }
+}
+
+/// Kind of pin selected by automatic code-signing pinning (`source add --auto-pin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceSigningPinKind {
+    /// Pinned by leaf code-signing certificate SHA-256 thumbprint.
+    CertificateSha256,
+    /// Pinned by Azure Artifact Signing durable publisher ID.
+    ArtifactSigningPublisherId,
+}
+
+/// Optional code-signing pinning configuration for MSIX pre-indexed sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceSigningPinOptions {
+    /// Pinned leaf code-signing certificate thumbprints (SHA-256 or SHA-1 hex).
+    pub cert_thumbprints: Vec<String>,
+    /// Pinned Azure Artifact Signing publisher IDs (dotted-decimal or full EKU OID).
+    pub artifact_signing_publisher_ids: Vec<String>,
+    /// Optional expected MSIX `Identity/@Publisher` distinguished name.
+    pub publisher: Option<String>,
+    /// Optional explicit TLS and MSIX signing root CA certificate files.
+    pub trusted_ca: Vec<PathBuf>,
+    /// When true, download and trust-verify the source MSIX immediately and pin its signer automatically.
+    pub auto_pin: bool,
+}
+
+impl SourceSigningPinOptions {
+    /// Returns true if any pin, trust anchor, publisher, or auto-pin option is set.
+    #[must_use]
+    pub fn has_any(&self) -> bool {
+        self.auto_pin
+            || !self.cert_thumbprints.is_empty()
+            || !self.artifact_signing_publisher_ids.is_empty()
+            || self.publisher.is_some()
+            || !self.trusted_ca.is_empty()
+    }
+}
+
+/// Result returned when a source is automatically pinned from its verified MSIX signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceAutoPinResult {
+    /// Whether an Azure Artifact Signing publisher ID or a certificate SHA-256 thumbprint was pinned.
+    pub pin_kind: SourceSigningPinKind,
+    /// The canonical value that was pinned.
+    pub pin_value: String,
+    /// Verified leaf signer certificate subject distinguished name.
+    pub signer_subject: String,
+    /// Verified leaf signer certificate SHA-256 thumbprint (lowercase hex).
+    pub signer_sha256_thumbprint: String,
+    /// Verified leaf signer certificate SHA-1 thumbprint (lowercase hex).
+    pub signer_sha1_thumbprint: String,
+    /// Verified Azure Artifact Signing publisher ID, when the signer carries an Artifact Signing EKU.
+    pub artifact_signing_publisher_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SourceStore {
     sources: Vec<SourceRecord>,
+}
+
+struct DownloadedAutoPinBundle {
+    pin: SourceAutoPinResult,
+    manifest_publisher: String,
+    package_bytes: Vec<u8>,
+    index_bytes: Vec<u8>,
+    source_version: Option<String>,
+    headers: HeaderMap,
 }
 
 impl Default for SourceStore {
@@ -249,6 +330,8 @@ impl Default for SourceStore {
                     last_modified: None,
                     publisher: None,
                     trusted_ca: Vec::new(),
+                    cert_thumbprints: Vec::new(),
+                    artifact_signing_publisher_ids: Vec::new(),
                 },
                 SourceRecord {
                     name: "msstore".to_owned(),
@@ -264,6 +347,8 @@ impl Default for SourceStore {
                     last_modified: None,
                     publisher: None,
                     trusted_ca: Vec::new(),
+                    cert_thumbprints: Vec::new(),
+                    artifact_signing_publisher_ids: Vec::new(),
                 },
             ],
         }
@@ -1414,42 +1499,204 @@ impl Repository {
         explicit: bool,
         priority: i32,
     ) -> Result<()> {
-        validate_source_argument(arg)?;
-        if kind == SourceKind::HomebrewPreIndexed {
-            bail!("Homebrew static sources require an expected publisher and explicit trust configuration.");
+        let _ = self.add_source_with_signing_pins(name, arg, kind, trust_level, explicit, priority, None)?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors add_source_with_metadata parameters plus optional signing pins"
+    )]
+    pub fn add_source_with_signing_pins(
+        &mut self,
+        name: &str,
+        arg: &str,
+        kind: SourceKind,
+        trust_level: Option<&str>,
+        explicit: bool,
+        priority: i32,
+        signing_pins: Option<&SourceSigningPinOptions>,
+    ) -> Result<Option<SourceAutoPinResult>> {
+        self.add_source_with_signing_pins_inner(name, arg, kind, trust_level, explicit, priority, signing_pins, true)
+    }
+
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test seam mirroring add_source_with_signing_pins"
+    )]
+    pub(crate) fn add_source_with_signing_pins_unvalidated(
+        &mut self,
+        name: &str,
+        arg: &str,
+        kind: SourceKind,
+        trust_level: Option<&str>,
+        explicit: bool,
+        priority: i32,
+        signing_pins: Option<&SourceSigningPinOptions>,
+    ) -> Result<Option<SourceAutoPinResult>> {
+        self.add_source_with_signing_pins_inner(name, arg, kind, trust_level, explicit, priority, signing_pins, false)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper backing add_source_with_signing_pins"
+    )]
+    fn add_source_with_signing_pins_inner(
+        &mut self,
+        name: &str,
+        arg: &str,
+        kind: SourceKind,
+        trust_level: Option<&str>,
+        explicit: bool,
+        priority: i32,
+        signing_pins: Option<&SourceSigningPinOptions>,
+        validate_url: bool,
+    ) -> Result<Option<SourceAutoPinResult>> {
+        let default_pins = SourceSigningPinOptions::default();
+        let pins = signing_pins.unwrap_or(&default_pins);
+        if kind == SourceKind::Rest && pins.has_any() {
+            bail!(
+                "Code signing pinning is only supported for MSIX pre-indexed sources (Microsoft.PreIndexed.Package and Pinget.PreIndexed.Homebrew)."
+            );
         }
-        if self.uses_system_winget_sources() {
-            system_winget_add_source(name, arg, kind, &normalize_source_trust_level(trust_level)?, explicit)?;
-            self.refresh_system_winget_sources()?;
-            return Ok(());
+        if pins.auto_pin && (!pins.cert_thumbprints.is_empty() || !pins.artifact_signing_publisher_ids.is_empty()) {
+            bail!("Do not combine --auto-pin with explicit --cert-thumbprint or --artifact-signing-publisher-id.");
         }
 
-        if self.store.sources.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
-            bail!("A source with name '{name}' already exists.");
+        let mut cert_thumbprints = homebrew_source::normalize_cert_thumbprints(&pins.cert_thumbprints)?;
+        let mut artifact_signing_publisher_ids =
+            homebrew_source::normalize_artifact_signing_publisher_ids(&pins.artifact_signing_publisher_ids)?;
+        let mut publisher = match pins.publisher.as_deref() {
+            Some(value) => Some(homebrew_source::normalize_publisher(value)?),
+            None => None,
+        };
+        let trusted_ca = homebrew_source::normalize_trusted_ca(&pins.trusted_ca)?;
+
+        let normalized_arg = if kind == SourceKind::HomebrewPreIndexed {
+            if cfg!(windows) {
+                bail!("Homebrew sources are only supported on native macOS and Linux clients.");
+            }
+            if self.uses_system_winget_sources() {
+                bail!("Homebrew sources require Pinget's private source store, not WinGet source management.");
+            }
+            if trust_level.is_some() || explicit || priority != 0 {
+                bail!("--trust-level, --explicit, and priority are not supported for Pinget Homebrew sources.");
+            }
+            if publisher.is_none() && !pins.auto_pin {
+                bail!("Homebrew static sources require an expected publisher or --auto-pin.");
+            }
+            if validate_url {
+                validate_homebrew_source_base_url(arg)?;
+            }
+            arg.trim().trim_end_matches('/').to_owned()
+        } else {
+            if validate_url {
+                validate_source_argument(arg)?;
+            }
+            arg.to_owned()
+        };
+
+        if self.source_mode == EffectiveSourceMode::SystemWingetDirect && pins.has_any() {
+            bail!(
+                "Code signing pins require Pinget's private or mirrored source store, not direct system WinGet source management."
+            );
         }
-        if self.store.sources.iter().any(|s| s.arg == arg) {
-            bail!("A source with argument '{arg}' already exists.");
+
+        if !self.uses_system_winget_sources() {
+            if self.store.sources.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
+                bail!("A source with name '{name}' already exists.");
+            }
+            if self
+                .store
+                .sources
+                .iter()
+                .any(|s| same_source_argument(&s.arg, &normalized_arg))
+            {
+                bail!("A source with argument '{arg}' already exists.");
+            }
         }
+
+        let normalized_trust_level = if kind == SourceKind::HomebrewPreIndexed {
+            "Trusted".to_owned()
+        } else {
+            normalize_source_trust_level(trust_level)?
+        };
+
+        let auto_pin_bundle = if pins.auto_pin {
+            let bundle = self.download_and_auto_pin_source(&normalized_arg, kind, publisher.as_deref(), &trusted_ca)?;
+            match bundle.pin.pin_kind {
+                SourceSigningPinKind::ArtifactSigningPublisherId => {
+                    artifact_signing_publisher_ids = vec![bundle.pin.pin_value.clone()];
+                }
+                SourceSigningPinKind::CertificateSha256 => {
+                    cert_thumbprints = vec![bundle.pin.pin_value.clone()];
+                }
+            }
+            if kind == SourceKind::HomebrewPreIndexed && publisher.is_none() {
+                publisher = Some(bundle.manifest_publisher.clone());
+            }
+            Some(bundle)
+        } else {
+            None
+        };
+
+        if self.uses_system_winget_sources() {
+            system_winget_add_source(name, &normalized_arg, kind, &normalized_trust_level, explicit)?;
+            self.refresh_system_winget_sources()?;
+            if pins.has_any()
+                && let Some(source_index) = self
+                    .store
+                    .sources
+                    .iter()
+                    .position(|s| s.name.eq_ignore_ascii_case(name))
+            {
+                let source = &mut self.store.sources[source_index];
+                source.publisher = publisher;
+                source.trusted_ca = trusted_ca;
+                source.cert_thumbprints = cert_thumbprints;
+                source.artifact_signing_publisher_ids = artifact_signing_publisher_ids;
+                let pin_result = if let Some(bundle) = auto_pin_bundle {
+                    self.persist_verified_source_cache(source_index, &bundle)?;
+                    Some(bundle.pin)
+                } else {
+                    None
+                };
+                self.save_store()?;
+                return Ok(pin_result);
+            }
+            return Ok(auto_pin_bundle.map(|bundle| bundle.pin));
+        }
+
         let identifier = name.to_owned();
         self.store.sources.push(SourceRecord {
             name: name.to_owned(),
             kind,
-            arg: arg.to_owned(),
+            arg: normalized_arg,
             identifier,
-            trust_level: normalize_source_trust_level(trust_level)?,
+            trust_level: normalized_trust_level,
             explicit,
             priority,
             last_update: None,
             source_version: None,
             etag: None,
             last_modified: None,
-            publisher: None,
-            trusted_ca: Vec::new(),
+            publisher,
+            trusted_ca,
+            cert_thumbprints,
+            artifact_signing_publisher_ids,
         });
+        let source_index = self.store.sources.len() - 1;
+        let pin_result = if let Some(bundle) = auto_pin_bundle {
+            self.persist_verified_source_cache(source_index, &bundle)?;
+            Some(bundle.pin)
+        } else {
+            None
+        };
         if self.source_mode != EffectiveSourceMode::SystemWingetDirect {
             self.save_store()?;
         }
-        Ok(())
+        Ok(pin_result)
     }
 
     pub fn add_homebrew_source(
@@ -1459,81 +1706,163 @@ impl Repository {
         publisher: &str,
         trusted_ca: &[PathBuf],
     ) -> Result<()> {
-        if cfg!(windows) {
-            bail!("Homebrew sources are only supported on native macOS and Linux clients.");
-        }
-        if self.uses_system_winget_sources() {
-            bail!("Homebrew sources require Pinget's private source store, not WinGet source management.");
-        }
-        validate_homebrew_source_base_url(arg)?;
-        let normalized_arg = arg.trim().trim_end_matches('/');
-        if publisher.trim().is_empty() || publisher.len() > 1024 || publisher.chars().any(char::is_control) {
-            bail!("expected MSIX publisher must be a nonempty distinguished name of at most 1024 characters.");
-        }
-        let trusted_ca = trusted_ca
-            .iter()
-            .map(|path| {
-                let path = path
-                    .canonicalize()
-                    .with_context(|| format!("trusted CA does not exist: {}", path.display()))?;
-                if !path.is_file() {
-                    bail!("trusted CA must be a file: {}", path.display());
-                }
-                Ok(path.to_string_lossy().into_owned())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if self
-            .store
-            .sources
-            .iter()
-            .any(|source| source.name.eq_ignore_ascii_case(name))
-        {
-            bail!("A source with name '{name}' already exists.");
-        }
-        if self.store.sources.iter().any(|source| source.arg == normalized_arg) {
-            bail!("A source with argument '{arg}' already exists.");
-        }
-        self.store.sources.push(SourceRecord {
-            name: name.to_owned(),
-            kind: SourceKind::HomebrewPreIndexed,
-            arg: normalized_arg.to_owned(),
-            identifier: name.to_owned(),
-            trust_level: "Trusted".to_owned(),
-            explicit: false,
-            priority: 0,
-            last_update: None,
-            source_version: None,
-            etag: None,
-            last_modified: None,
+        let pins = SourceSigningPinOptions {
             publisher: Some(publisher.to_owned()),
-            trusted_ca,
-        });
-        self.save_store()?;
+            trusted_ca: trusted_ca.to_vec(),
+            ..Default::default()
+        };
+        let _ =
+            self.add_source_with_signing_pins(name, arg, SourceKind::HomebrewPreIndexed, None, false, 0, Some(&pins))?;
         Ok(())
     }
 
     pub fn edit_source(&mut self, name: &str, explicit: Option<bool>, trust_level: Option<&str>) -> Result<()> {
-        if self.uses_system_winget_sources() {
+        let _ = self.edit_source_with_signing_pins(name, explicit, trust_level, None, false)?;
+        Ok(())
+    }
+
+    pub fn edit_source_with_signing_pins(
+        &mut self,
+        name: &str,
+        explicit: Option<bool>,
+        trust_level: Option<&str>,
+        signing_pins: Option<&SourceSigningPinOptions>,
+        clear_signing_pins: bool,
+    ) -> Result<Option<SourceAutoPinResult>> {
+        let default_pins = SourceSigningPinOptions::default();
+        let pins = signing_pins.unwrap_or(&default_pins);
+        if clear_signing_pins && pins.has_any() {
+            bail!("Do not combine --clear-signing-pins with signing pin options.");
+        }
+        if pins.auto_pin && (!pins.cert_thumbprints.is_empty() || !pins.artifact_signing_publisher_ids.is_empty()) {
+            bail!("Do not combine --auto-pin with explicit --cert-thumbprint or --artifact-signing-publisher-id.");
+        }
+        if self.uses_system_winget_sources()
+            && (explicit.is_some() || trust_level.is_some() || !self.mirrors_system_winget_sources())
+        {
             bail!("Editing system WinGet sources is not supported by winget source commands.");
         }
 
-        let source = self
+        let source_index = self
             .store
             .sources
-            .iter_mut()
-            .find(|source| source.name.eq_ignore_ascii_case(name))
+            .iter()
+            .position(|source| source.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| anyhow!("Source '{name}' not found."))?;
+        let source_kind = self.store.sources[source_index].kind;
+        if source_kind == SourceKind::Rest && (clear_signing_pins || pins.has_any()) {
+            bail!(
+                "Code signing pinning is only supported for MSIX pre-indexed sources (Microsoft.PreIndexed.Package and Pinget.PreIndexed.Homebrew)."
+            );
+        }
 
+        let normalized_trust_level = if trust_level.is_some() {
+            Some(normalize_source_trust_level(trust_level)?)
+        } else {
+            None
+        };
+
+        let mut auto_pin_result = None;
+        let mut pins_changed = false;
+
+        if clear_signing_pins {
+            let source = &mut self.store.sources[source_index];
+            source.cert_thumbprints.clear();
+            source.artifact_signing_publisher_ids.clear();
+            pins_changed = true;
+        } else if pins.auto_pin {
+            let effective_trusted_ca = if !pins.trusted_ca.is_empty() {
+                homebrew_source::normalize_trusted_ca(&pins.trusted_ca)?
+            } else {
+                self.store.sources[source_index].trusted_ca.clone()
+            };
+            let explicit_publisher = match pins.publisher.as_deref() {
+                Some(value) => Some(homebrew_source::normalize_publisher(value)?),
+                None => None,
+            };
+            let source_arg = self.store.sources[source_index].arg.clone();
+            let bundle = self.download_and_auto_pin_source(
+                &source_arg,
+                source_kind,
+                explicit_publisher.as_deref(),
+                &effective_trusted_ca,
+            )?;
+            {
+                let source = &mut self.store.sources[source_index];
+                match bundle.pin.pin_kind {
+                    SourceSigningPinKind::ArtifactSigningPublisherId => {
+                        source.artifact_signing_publisher_ids = vec![bundle.pin.pin_value.clone()];
+                        source.cert_thumbprints.clear();
+                    }
+                    SourceSigningPinKind::CertificateSha256 => {
+                        source.cert_thumbprints = vec![bundle.pin.pin_value.clone()];
+                        source.artifact_signing_publisher_ids.clear();
+                    }
+                }
+                if !pins.trusted_ca.is_empty() {
+                    source.trusted_ca = effective_trusted_ca;
+                }
+                if let Some(publisher) = explicit_publisher {
+                    source.publisher = Some(publisher);
+                } else if source_kind == SourceKind::HomebrewPreIndexed {
+                    source.publisher = Some(bundle.manifest_publisher.clone());
+                }
+            }
+            self.persist_verified_source_cache(source_index, &bundle)?;
+            auto_pin_result = Some(bundle.pin);
+        } else if pins.has_any() {
+            let cert_thumbprints = if !pins.cert_thumbprints.is_empty() {
+                Some(homebrew_source::normalize_cert_thumbprints(&pins.cert_thumbprints)?)
+            } else {
+                None
+            };
+            let publisher_ids = if !pins.artifact_signing_publisher_ids.is_empty() {
+                Some(homebrew_source::normalize_artifact_signing_publisher_ids(
+                    &pins.artifact_signing_publisher_ids,
+                )?)
+            } else {
+                None
+            };
+            let publisher = match pins.publisher.as_deref() {
+                Some(value) => Some(homebrew_source::normalize_publisher(value)?),
+                None => None,
+            };
+            let trusted_ca = if !pins.trusted_ca.is_empty() {
+                Some(homebrew_source::normalize_trusted_ca(&pins.trusted_ca)?)
+            } else {
+                None
+            };
+            let source = &mut self.store.sources[source_index];
+            if let Some(thumbprints) = cert_thumbprints {
+                source.cert_thumbprints = thumbprints;
+            }
+            if let Some(ids) = publisher_ids {
+                source.artifact_signing_publisher_ids = ids;
+            }
+            if let Some(publisher) = publisher {
+                source.publisher = Some(publisher);
+            }
+            if let Some(anchors) = trusted_ca {
+                source.trusted_ca = anchors;
+            }
+            pins_changed = true;
+        }
+
+        let source = &mut self.store.sources[source_index];
         if let Some(explicit) = explicit {
             source.explicit = explicit;
         }
-
-        if trust_level.is_some() {
-            source.trust_level = normalize_source_trust_level(trust_level)?;
+        if let Some(trust_level) = normalized_trust_level {
+            source.trust_level = trust_level;
+        }
+        if pins_changed {
+            source.etag = None;
+            source.last_modified = None;
+            source.source_version = None;
         }
 
         self.save_store()?;
-        Ok(())
+        Ok(auto_pin_result)
     }
 
     pub fn remove_source(&mut self, name: &str) -> Result<()> {
@@ -4162,6 +4491,164 @@ impl Repository {
         Ok(detail)
     }
 
+    fn build_source_http_client(&self, kind: SourceKind, trusted_ca: &[String]) -> Result<Option<Client>> {
+        if kind != SourceKind::HomebrewPreIndexed && trusted_ca.is_empty() {
+            return Ok(None);
+        }
+        let mut builder = Client::builder()
+            .user_agent(&self.user_agent)
+            .timeout(StdDuration::from_secs(30 * 60));
+        if kind == SourceKind::HomebrewPreIndexed {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        for anchor in trusted_ca {
+            builder = builder.add_root_certificate(load_homebrew_trust_anchor(anchor)?);
+        }
+        builder.build().context("failed to build source HTTP client").map(Some)
+    }
+
+    fn download_and_auto_pin_source(
+        &self,
+        base_url: &str,
+        kind: SourceKind,
+        expected_publisher: Option<&str>,
+        trusted_ca: &[String],
+    ) -> Result<DownloadedAutoPinBundle> {
+        let custom_client = self.build_source_http_client(kind, trusted_ca)?;
+        let client = custom_client.as_ref().unwrap_or(&self.client);
+        let candidates: &[&str] = match kind {
+            SourceKind::HomebrewPreIndexed => &["brew.msix"],
+            SourceKind::PreIndexed => PREINDEXED_CANDIDATES,
+            SourceKind::Rest => bail!("Auto-pinning is only supported for MSIX pre-indexed sources."),
+        };
+
+        const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        let mut last_error = None;
+        for candidate in candidates {
+            let url = format!("{}/{}", base_url.trim_end_matches('/'), candidate);
+            let response = match client.get(&url).send() {
+                Ok(response) => response,
+                Err(error) => {
+                    last_error = Some(anyhow!("candidate {candidate} failed: {error}"));
+                    continue;
+                }
+            };
+            if !response.status().is_success() {
+                last_error = Some(anyhow!("candidate {candidate} returned HTTP {}", response.status()));
+                continue;
+            }
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_SOURCE_BYTES)
+            {
+                bail!("source MSIX exceeds the 2 GiB size limit");
+            }
+            let headers = response.headers().clone();
+            let source_version = headers
+                .get("x-ms-meta-sourceversion")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let mut package_bytes = Vec::new();
+            response
+                .take(MAX_SOURCE_BYTES + 1)
+                .read_to_end(&mut package_bytes)
+                .with_context(|| format!("failed to read source package from {url}"))?;
+            if package_bytes.len() as u64 > MAX_SOURCE_BYTES {
+                bail!("source MSIX exceeds the 2 GiB size limit");
+            }
+
+            let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+            let temp_msix = std::env::temp_dir().join(format!("pinget-autopin-{}-{stamp}.msix", std::process::id()));
+            fs::write(&temp_msix, &package_bytes).context("failed to stage MSIX for auto-pin verification")?;
+            let verified = homebrew_source::inspect_and_verify_for_auto_pin(
+                &temp_msix,
+                &package_bytes,
+                kind,
+                expected_publisher,
+                trusted_ca,
+            );
+            let _ = fs::remove_file(&temp_msix);
+            let verified = verified?;
+
+            return Ok(DownloadedAutoPinBundle {
+                pin: verified.pin,
+                manifest_publisher: verified.manifest_publisher,
+                package_bytes,
+                index_bytes: verified.index_bytes,
+                source_version,
+                headers,
+            });
+        }
+
+        Err(last_error.unwrap_or_else(|| anyhow!("failed to download source MSIX for auto-pinning")))
+    }
+
+    fn persist_verified_source_cache(&mut self, source_index: usize, bundle: &DownloadedAutoPinBundle) -> Result<()> {
+        let source_snapshot = self.store.sources[source_index].clone();
+        let state_dir = self.source_state_dir(&source_snapshot);
+        fs::create_dir_all(&state_dir).context("failed to create source state directory")?;
+        let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let index_temp = state_dir.join(format!("index.{stamp}.tmp"));
+        let package_temp = state_dir.join(format!("source.{stamp}.tmp.msix"));
+
+        let persist = (|| -> Result<()> {
+            fs::write(&index_temp, &bundle.index_bytes).context("failed to persist temporary source index")?;
+            Self::validate_preindexed_sqlite_index(&index_temp, source_snapshot.kind)?;
+            fs::write(&package_temp, &bundle.package_bytes).context("failed to persist temporary source package")?;
+            let index_path = self.preindexed_index_path(&source_snapshot);
+            replace_file(&index_temp, &index_path).context("failed to activate verified source index")?;
+            remove_sqlite_sidecars(&index_path);
+            replace_file(&package_temp, &self.preindexed_package_path(&source_snapshot))
+                .context("failed to persist verified source package")?;
+            Ok(())
+        })();
+        if let Err(error) = persist {
+            let _ = fs::remove_file(&index_temp);
+            let _ = fs::remove_file(&package_temp);
+            return Err(error);
+        }
+
+        let source = &mut self.store.sources[source_index];
+        source.last_update = Some(Utc::now());
+        source.source_version = bundle.source_version.clone();
+        update_preindexed_http_validators(source, &bundle.headers);
+        Ok(())
+    }
+
+    fn validate_preindexed_sqlite_index(index_path: &Path, kind: SourceKind) -> Result<()> {
+        let connection = Self::open_sqlite_connection(index_path.to_path_buf())?;
+        if kind == SourceKind::HomebrewPreIndexed {
+            query_v2_matches(&connection, &PackageQuery::default(), SearchSemantics::Many)
+                .context("verified Homebrew source index has an unsupported schema")?;
+            return Ok(());
+        }
+        let mut rows = pollster::block_on(connection.query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('packages', 'manifest')",
+            (),
+        ))
+        .context("verified source index is not a readable SQLite database")?;
+        let mut has_packages = false;
+        let mut has_manifest = false;
+        while let Some(row) = pollster::block_on(rows.next())? {
+            if let Ok(name) = row.get::<String>(0) {
+                if name.eq_ignore_ascii_case("packages") {
+                    has_packages = true;
+                } else if name.eq_ignore_ascii_case("manifest") {
+                    has_manifest = true;
+                }
+            }
+        }
+        if has_packages {
+            query_v2_matches(&connection, &PackageQuery::default(), SearchSemantics::Many)
+                .context("verified v2 source index has an unsupported schema")?;
+            return Ok(());
+        }
+        if has_manifest {
+            return Ok(());
+        }
+        bail!("verified source index does not contain a recognized WinGet v1 or v2 schema")
+    }
+
     fn open_sqlite_connection(path: PathBuf) -> Result<Connection> {
         let path_text = path.to_string_lossy().into_owned();
         let database = pollster::block_on(SqlBuilder::new_local(&path_text).build())
@@ -4173,6 +4660,9 @@ impl Repository {
 
     fn update_preindexed(&mut self, source_index: usize) -> Result<String> {
         let source_snapshot = self.store.sources[source_index].clone();
+        if source_snapshot.has_signing_pins() {
+            return self.update_preindexed_pinned(source_index);
+        }
         let state_dir = self.source_state_dir(&source_snapshot);
         fs::create_dir_all(&state_dir).context("failed to create source state directory")?;
         let index_path = self.preindexed_index_path(&source_snapshot);
@@ -4269,6 +4759,132 @@ impl Repository {
         Err(last_error.unwrap_or_else(|| anyhow!("no preindexed source candidate succeeded")))
     }
 
+    fn update_preindexed_pinned(&mut self, source_index: usize) -> Result<String> {
+        let source_snapshot = self.store.sources[source_index].clone();
+        let client = self
+            .build_source_http_client(source_snapshot.kind, &source_snapshot.trusted_ca)?
+            .unwrap_or_else(|| self.client.clone());
+        let state_dir = self.source_state_dir(&source_snapshot);
+        fs::create_dir_all(&state_dir).context("failed to create source state directory")?;
+        let index_path = self.preindexed_index_path(&source_snapshot);
+        let has_local_index = index_path.exists();
+
+        const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        let mut last_error = None;
+        for candidate in PREINDEXED_CANDIDATES {
+            let url = format!("{}/{}", source_snapshot.arg.trim_end_matches('/'), candidate);
+            if has_local_index
+                && let Some(detail) = self.try_skip_unchanged_preindexed_by_source_version_with_client(
+                    &client,
+                    source_index,
+                    &url,
+                    candidate,
+                )
+            {
+                return Ok(detail);
+            }
+
+            let mut request = client.get(&url);
+            if has_local_index {
+                if let Some(etag) = &source_snapshot.etag
+                    && let Ok(value) = HeaderValue::from_str(etag)
+                {
+                    request = request.header(IF_NONE_MATCH, value);
+                }
+                if let Some(last_modified) = &source_snapshot.last_modified
+                    && let Ok(value) = HeaderValue::from_str(last_modified)
+                {
+                    request = request.header(IF_MODIFIED_SINCE, value);
+                }
+            }
+
+            let response = match request.send() {
+                Ok(response) => response,
+                Err(error) => {
+                    last_error = Some(anyhow!("candidate {candidate} failed: {error}"));
+                    continue;
+                }
+            };
+            if response.status() == StatusCode::NOT_MODIFIED && has_local_index {
+                let source = &mut self.store.sources[source_index];
+                update_preindexed_http_validators(source, response.headers());
+                source.last_update = Some(Utc::now());
+                return Ok(format!("already up to date from {candidate}"));
+            }
+            if !response.status().is_success() {
+                last_error = Some(anyhow!("candidate {candidate} returned HTTP {}", response.status()));
+                continue;
+            }
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_SOURCE_BYTES)
+            {
+                bail!("source MSIX {candidate} exceeds the 2 GiB size limit");
+            }
+            let header_version = response
+                .headers()
+                .get("x-ms-meta-sourceversion")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let headers = response.headers().clone();
+
+            let mut payload = Vec::new();
+            response
+                .take(MAX_SOURCE_BYTES + 1)
+                .read_to_end(&mut payload)
+                .with_context(|| format!("failed to read preindexed package {candidate}"))?;
+            if payload.len() as u64 > MAX_SOURCE_BYTES {
+                bail!("source MSIX {candidate} exceeds the 2 GiB size limit");
+            }
+
+            // Once a candidate returns HTTP 200 OK, never fall back to an unsigned candidate if
+            // signature, pin, or index validation fails.
+            let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+            let package_temp = state_dir.join(format!("{candidate}.{stamp}.tmp.msix"));
+            let index_temp = state_dir.join(format!("index.{stamp}.tmp"));
+            let result = (|| -> Result<()> {
+                let mut package_file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&package_temp)
+                    .context("failed to create temporary source package")?;
+                package_file.write_all(&payload)?;
+                package_file.sync_all()?;
+                drop(package_file);
+
+                let index_bytes = homebrew_source::verify_source_msix(&package_temp, &payload, &source_snapshot)?;
+                let mut index_file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&index_temp)
+                    .context("failed to create temporary verified source index")?;
+                index_file.write_all(&index_bytes)?;
+                index_file.sync_all()?;
+                drop(index_file);
+
+                Self::validate_preindexed_sqlite_index(&index_temp, source_snapshot.kind)?;
+                replace_file(&index_temp, &index_path).context("failed to activate verified source index")?;
+                remove_sqlite_sidecars(&index_path);
+                replace_file(&package_temp, &self.preindexed_package_path(&source_snapshot))
+                    .context("failed to persist verified source package")?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let _ = fs::remove_file(&package_temp);
+                let _ = fs::remove_file(&index_temp);
+                return Err(error);
+            }
+
+            let source = &mut self.store.sources[source_index];
+            source.last_update = Some(Utc::now());
+            source.source_version = header_version;
+            update_preindexed_http_validators(source, &headers);
+            return Ok(format!("downloaded and verified {candidate}"));
+        }
+
+        Err(last_error.unwrap_or_else(|| anyhow!("no preindexed source candidate succeeded")))
+    }
+
     fn update_homebrew_preindexed(&mut self, source_index: usize) -> Result<String> {
         if cfg!(windows) {
             bail!("Homebrew static sources are only supported on native macOS and Linux clients.");
@@ -4311,7 +4927,6 @@ impl Repository {
         }
         let headers = response.headers().clone();
         let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
-        // Psign chooses its MSIX verifier from the file extension.
         let package_temp = state_dir.join(format!("brew.{stamp}.tmp.msix"));
         let index_temp = state_dir.join(format!("index.{stamp}.tmp"));
         let result = (|| {
@@ -4330,7 +4945,7 @@ impl Repository {
                 .context("failed to flush temporary Homebrew source package")?;
             drop(package_file);
 
-            let index_bytes = homebrew_source::verify_msix(&package_temp, &source_snapshot, None)?;
+            let index_bytes = homebrew_source::verify_msix(&package_temp, &source_snapshot)?;
             let mut index_file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -4378,8 +4993,19 @@ impl Repository {
         url: &str,
         candidate: &str,
     ) -> Option<String> {
+        let client = self.client.clone();
+        self.try_skip_unchanged_preindexed_by_source_version_with_client(&client, source_index, url, candidate)
+    }
+
+    fn try_skip_unchanged_preindexed_by_source_version_with_client(
+        &mut self,
+        client: &Client,
+        source_index: usize,
+        url: &str,
+        candidate: &str,
+    ) -> Option<String> {
         let current_version = self.store.sources[source_index].source_version.as_deref()?;
-        let response = self.client.head(url).send().ok()?;
+        let response = client.head(url).send().ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -6714,6 +7340,10 @@ fn merge_source_cache_metadata(target: &mut SourceStore, prior: &SourceStore) {
         source.source_version = previous.source_version.clone();
         source.etag = previous.etag.clone();
         source.last_modified = previous.last_modified.clone();
+        source.publisher = previous.publisher.clone();
+        source.trusted_ca = previous.trusted_ca.clone();
+        source.cert_thumbprints = previous.cert_thumbprints.clone();
+        source.artifact_signing_publisher_ids = previous.artifact_signing_publisher_ids.clone();
     }
 }
 
@@ -7194,6 +7824,8 @@ fn parse_system_winget_source_record(value: &JsonValue) -> Result<SourceRecord> 
         last_modified: None,
         publisher: None,
         trusted_ca: Vec::new(),
+        cert_thumbprints: Vec::new(),
+        artifact_signing_publisher_ids: Vec::new(),
     })
 }
 
@@ -7480,6 +8112,8 @@ fn map_packaged_source_entry(entry: &BTreeMap<String, Option<String>>) -> Option
         last_modified: None,
         publisher: None,
         trusted_ca: Vec::new(),
+        cert_thumbprints: Vec::new(),
+        artifact_signing_publisher_ids: Vec::new(),
     })
 }
 
@@ -16983,6 +17617,8 @@ mod tests {
             last_modified: None,
             publisher: None,
             trusted_ca: Vec::new(),
+            cert_thumbprints: Vec::new(),
+            artifact_signing_publisher_ids: Vec::new(),
         };
 
         assert_eq!(store_path(&app_root), app_root.join("sources.json"));
@@ -21504,6 +22140,8 @@ Installers:
             last_modified: None,
             publisher: None,
             trusted_ca: Vec::new(),
+            cert_thumbprints: Vec::new(),
+            artifact_signing_publisher_ids: Vec::new(),
         }
     }
 
@@ -22215,6 +22853,8 @@ Installers:
             last_modified: None,
             publisher: None,
             trusted_ca: Vec::new(),
+            cert_thumbprints: Vec::new(),
+            artifact_signing_publisher_ids: Vec::new(),
         }];
 
         let item = list_match_from_installed(package, &sources);
@@ -22288,6 +22928,8 @@ Installers:
             last_modified: None,
             publisher: None,
             trusted_ca: Vec::new(),
+            cert_thumbprints: Vec::new(),
+            artifact_signing_publisher_ids: Vec::new(),
         }];
 
         let item = list_match_from_installed(package, &sources);
@@ -22331,6 +22973,8 @@ Installers:
                 last_modified: None,
                 publisher: None,
                 trusted_ca: Vec::new(),
+                cert_thumbprints: Vec::new(),
+                artifact_signing_publisher_ids: Vec::new(),
             },
             SourceRecord {
                 name: "short".to_owned(),
@@ -22346,6 +22990,8 @@ Installers:
                 last_modified: None,
                 publisher: None,
                 trusted_ca: Vec::new(),
+                cert_thumbprints: Vec::new(),
+                artifact_signing_publisher_ids: Vec::new(),
             },
         ];
 

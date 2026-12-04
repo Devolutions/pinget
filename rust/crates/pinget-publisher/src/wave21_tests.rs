@@ -113,10 +113,10 @@ fn r21_4_arp_display_names_are_also_indexed_with_their_architecture() {
 }
 
 #[test]
-fn r21_6_explicit_psign_tool_path_is_absolute() {
-    let found = psign::find_psign_tool(Some(Path::new("Cargo.toml"))).expect("existing file");
-    assert!(found.is_absolute(), "{}", found.display());
-    assert!(found.ends_with("Cargo.toml"));
+fn r21_6_signed_publishing_needs_no_external_tool() {
+    let report = doctor_with_tools(Some(Path::new("missing-psign-tool")));
+    assert!(report.signed_publish, "signature verifier is bundled");
+    assert!(report.psign_tool_path.is_none(), "no tool path is used");
 }
 
 #[test]
@@ -232,6 +232,7 @@ fn publication_rejects_same_build_and_version_with_different_index() {
         publisher: "CN=Pinget Index Revision".to_owned(),
         version: version.to_owned(),
         destination: dest,
+        signing: None,
     };
     let initial_package = package_options(&first_state, "1.0.0.0", "initial.msix", None);
     package(&initial_package).expect("initial package");
@@ -239,10 +240,9 @@ fn publication_rejects_same_build_and_version_with_different_index() {
         state: first_state,
         destination: destination.clone(),
         build_id: Some(first.build_id.clone()),
-        msix: initial_package.msix,
+        msix: Some(initial_package.msix),
         unsigned_development: true,
-        psign_tool: None,
-        trusted_ca: Vec::new(),
+        ..Default::default()
     };
     assert!(!publish(&first_publish).expect("initial publication").reused);
     assert!(publish(&first_publish).expect("same-index retry").reused);
@@ -263,10 +263,9 @@ fn publication_rejects_same_build_and_version_with_different_index() {
         state: second_state.clone(),
         destination: destination.clone(),
         build_id: Some(second.build_id),
-        msix: candidate.msix,
+        msix: Some(candidate.msix),
         unsigned_development: true,
-        psign_tool: None,
-        trusted_ca: Vec::new(),
+        ..Default::default()
     };
     let error = publish(&next).expect_err("same version with different index must not be reused");
     assert!(
@@ -277,7 +276,7 @@ fn publication_rejects_same_build_and_version_with_different_index() {
 
     let upgraded = package_options(&second_state, "1.0.0.1", "upgraded.msix", Some(destination.clone()));
     package(&upgraded).expect("higher-version preflight");
-    next.msix = upgraded.msix;
+    next.msix = Some(upgraded.msix);
     assert!(!publish(&next).expect("higher-version publication").reused);
     let marker = read_owner_marker(&destination.join(".pinget-publisher.json"))
         .expect("marker")

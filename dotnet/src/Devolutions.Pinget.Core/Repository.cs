@@ -243,43 +243,34 @@ public class Repository : IDisposable
 
     public void AddSource(string name, string arg, SourceKind kind, string trustLevel = "None", bool explicitSource = false, int priority = 0)
     {
-        if (kind == SourceKind.HomebrewPreIndexed)
-            throw new InvalidOperationException("Homebrew static sources require an expected publisher and explicit trust configuration.");
-        ValidateSourceArgument(arg);
-        AddSourceUnvalidated(name, arg, kind, trustLevel, explicitSource, priority);
+        _ = AddSource(name, arg, kind, trustLevel, explicitSource, priority, signingPins: null);
     }
+
+    public SourceAutoPinResult? AddSource(
+        string name,
+        string arg,
+        SourceKind kind,
+        string trustLevel,
+        bool explicitSource,
+        int priority,
+        SourceSigningPinOptions? signingPins) =>
+        AddSourceCore(name, arg, kind, trustLevel, explicitSource, priority, signingPins, validateUrl: true);
 
     public void AddHomebrewSource(string name, string arg, string publisher, IReadOnlyList<string> trustedCa)
     {
-        if (OperatingSystem.IsWindows())
-            throw new InvalidOperationException("Homebrew sources are only supported on native macOS and Linux clients.");
-        if (UsesSystemWingetSources)
-            throw new InvalidOperationException("Homebrew sources require Pinget's private source store, not WinGet source management.");
-        var normalizedArg = ValidateHomebrewSourceBaseUrl(arg);
-        if (string.IsNullOrWhiteSpace(publisher) || publisher.Length > 1024 || publisher.Any(char.IsControl))
-            throw new InvalidOperationException("Expected MSIX publisher must be a nonempty distinguished name of at most 1024 characters.");
-        var anchors = trustedCa.Select(path =>
-        {
-            var fullPath = Path.GetFullPath(path);
-            if (!File.Exists(fullPath))
-                throw new InvalidOperationException($"Trusted CA does not exist: {fullPath}");
-            return fullPath;
-        }).ToList();
-        if (_store.Sources.Any(source => string.Equals(source.Name, name, StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException($"A source with name '{name}' already exists.");
-        if (_store.Sources.Any(source => source.Arg == normalizedArg))
-            throw new InvalidOperationException($"A source with argument '{arg}' already exists.");
-        _store.Sources.Add(new SourceRecord
-        {
-            Name = name,
-            Kind = SourceKind.HomebrewPreIndexed,
-            Arg = normalizedArg,
-            Identifier = name,
-            TrustLevel = "Trusted",
-            Publisher = publisher,
-            TrustedCa = anchors,
-        });
-        SourceStoreManager.Save(_store, _appRoot);
+        _ = AddSourceCore(
+            name,
+            arg,
+            SourceKind.HomebrewPreIndexed,
+            "None",
+            explicitSource: false,
+            priority: 0,
+            new SourceSigningPinOptions
+            {
+                Publisher = publisher,
+                TrustedCa = trustedCa,
+            },
+            validateUrl: true);
     }
 
     /// <summary>
@@ -321,44 +312,309 @@ public class Repository : IDisposable
 
     /// <summary>
     /// Test seam: Core.Tests register loopback <c>http://</c> stub servers, which
-    /// <see cref="AddSource"/> refuses.
+    /// <see cref="AddSource(string, string, SourceKind, string, bool, int)"/> refuses.
     /// </summary>
     internal void AddSourceUnvalidated(string name, string arg, SourceKind kind, string trustLevel = "None", bool explicitSource = false, int priority = 0)
     {
-        if (kind == SourceKind.HomebrewPreIndexed)
-            throw new InvalidOperationException("Use AddHomebrewSource to configure a signed Homebrew source.");
-        if (UsesSystemWingetSources)
+        _ = AddSourceCore(name, arg, kind, trustLevel, explicitSource, priority, signingPins: null, validateUrl: false);
+    }
+
+    internal SourceAutoPinResult? AddSourceUnvalidated(
+        string name,
+        string arg,
+        SourceKind kind,
+        string trustLevel,
+        bool explicitSource,
+        int priority,
+        SourceSigningPinOptions? signingPins) =>
+        AddSourceCore(name, arg, kind, trustLevel, explicitSource, priority, signingPins, validateUrl: false);
+
+    private SourceAutoPinResult? AddSourceCore(
+        string name,
+        string arg,
+        SourceKind kind,
+        string trustLevel,
+        bool explicitSource,
+        int priority,
+        SourceSigningPinOptions? signingPins,
+        bool validateUrl)
+    {
+        var pins = signingPins ?? new SourceSigningPinOptions();
+        var hasPinOptions = pins.HasAnyOption || pins.Publisher is not null;
+
+        if (kind == SourceKind.Rest && hasPinOptions)
         {
-            SystemWingetSourceStore.AddSource(name, arg, kind, NormalizeSourceTrustLevel(trustLevel), explicitSource);
-            RefreshSystemWingetSources();
-            return;
+            throw new InvalidOperationException(
+                "Code signing pinning is only supported for MSIX pre-indexed sources (Microsoft.PreIndexed.Package and Pinget.PreIndexed.Homebrew).");
         }
 
-        if (_store.Sources.Any(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException($"A source with name '{name}' already exists.");
-        if (_store.Sources.Any(s => s.Arg == arg))
-            throw new InvalidOperationException($"A source with argument '{arg}' already exists.");
+        if (pins.AutoPin && (pins.CertThumbprints.Count > 0 || pins.ArtifactSigningPublisherIds.Count > 0))
+        {
+            throw new InvalidOperationException(
+                "Do not combine --auto-pin with explicit --cert-thumbprint or --artifact-signing-publisher-id.");
+        }
 
-        _store.Sources.Add(new SourceRecord
+        if (kind == SourceKind.HomebrewPreIndexed)
+        {
+            if (OperatingSystem.IsWindows())
+                throw new InvalidOperationException("Homebrew sources are only supported on native macOS and Linux clients.");
+            if (UsesSystemWingetSources)
+                throw new InvalidOperationException("Homebrew sources require Pinget's private source store, not WinGet source management.");
+            if (!string.Equals(trustLevel, "None", StringComparison.OrdinalIgnoreCase) || explicitSource || priority != 0)
+                throw new InvalidOperationException("Trust level, explicit mode, and priority are not supported for Pinget Homebrew sources.");
+            if (pins.Publisher is null && !pins.AutoPin)
+                throw new InvalidOperationException("Homebrew static sources require an expected publisher or --auto-pin.");
+        }
+
+        if (_sourceMode == EffectiveSourceMode.SystemWingetDirect && hasPinOptions)
+        {
+            throw new InvalidOperationException(
+                "Code signing pins require Pinget's private or mirror source mode and are not supported in direct system WinGet mode.");
+        }
+
+        var normalizedArg = arg;
+        if (validateUrl)
+        {
+            if (kind == SourceKind.HomebrewPreIndexed)
+                normalizedArg = ValidateHomebrewSourceBaseUrl(arg);
+            else
+                ValidateSourceArgument(arg);
+        }
+        else if (kind == SourceKind.HomebrewPreIndexed)
+        {
+            normalizedArg = arg.Trim().TrimEnd('/');
+        }
+
+        var normalizedThumbprints = pins.CertThumbprints.Count > 0
+            ? MsixSignatureVerification.NormalizeCertThumbprints(pins.CertThumbprints)
+            : [];
+        var normalizedPublisherIds = pins.ArtifactSigningPublisherIds.Count > 0
+            ? MsixSignatureVerification.NormalizeArtifactSigningPublisherIds(pins.ArtifactSigningPublisherIds)
+            : [];
+        var normalizedTrustedCa = pins.TrustedCa.Count > 0
+            ? MsixSignatureVerification.NormalizeTrustedCaPaths(pins.TrustedCa)
+            : [];
+        var validatedPublisher = pins.Publisher is not null
+            ? MsixSignatureVerification.ValidatePublisher(pins.Publisher)
+            : null;
+
+        if (!UsesSystemWingetSources)
+        {
+            if (_store.Sources.Any(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException($"A source with name '{name}' already exists.");
+            if (_store.Sources.Any(s => s.Arg == normalizedArg))
+                throw new InvalidOperationException($"A source with argument '{arg}' already exists.");
+        }
+        else if (MirrorsSystemWingetSources)
+        {
+            RefreshSystemWingetSources();
+            if (_store.Sources.Any(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException($"A source with name '{name}' already exists.");
+            if (_store.Sources.Any(s => string.Equals(s.Arg.Trim().TrimEnd('/'), normalizedArg.Trim().TrimEnd('/'), StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException($"A source with argument '{arg}' already exists.");
+        }
+
+        SourceAutoPinResult? autoPinResult = null;
+        PreIndexedSource.DownloadedMsix? autoPinDownloaded = null;
+        MsixSignatureVerification.MsixVerifiedSourcePackage? autoPinVerified = null;
+
+        if (pins.AutoPin)
+        {
+            (autoPinResult, autoPinDownloaded, autoPinVerified) = DownloadAndVerifyForAutoPin(
+                normalizedArg,
+                kind,
+                validatedPublisher,
+                normalizedTrustedCa);
+
+            if (autoPinResult.PinKind == SourceSigningPinKind.ArtifactSigningPublisherId)
+                normalizedPublisherIds = [autoPinResult.PinValue];
+            else
+                normalizedThumbprints = [autoPinResult.PinValue];
+
+            if (kind == SourceKind.HomebrewPreIndexed && validatedPublisher is null)
+                validatedPublisher = autoPinResult.SignerSubject;
+        }
+
+        if (UsesSystemWingetSources)
+        {
+            SystemWingetSourceStore.AddSource(name, normalizedArg, kind, NormalizeSourceTrustLevel(trustLevel), explicitSource);
+            RefreshSystemWingetSources();
+
+            if (MirrorsSystemWingetSources && (hasPinOptions || autoPinResult is not null))
+            {
+                var mirrored = _store.Sources.FirstOrDefault(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase))
+                    ?? throw new InvalidOperationException($"Mirrored source '{name}' was not found after adding it to WinGet.");
+
+                mirrored.Publisher = validatedPublisher;
+                mirrored.TrustedCa = normalizedTrustedCa;
+                mirrored.CertThumbprints = normalizedThumbprints;
+                mirrored.ArtifactSigningPublisherIds = normalizedPublisherIds;
+
+                if (autoPinDownloaded is not null && autoPinVerified is not null)
+                {
+                    PreIndexedSource.CommitVerifiedMsix(
+                        mirrored,
+                        autoPinDownloaded.Candidate,
+                        autoPinDownloaded.Bytes,
+                        autoPinVerified.IndexBytes,
+                        _appRoot,
+                        identifierKeyed: true);
+                    mirrored.SourceVersion = autoPinDownloaded.SourceVersion;
+                    mirrored.ETag = autoPinDownloaded.ETag;
+                    mirrored.LastModified = autoPinDownloaded.LastModified;
+                    mirrored.LastUpdate = DateTime.UtcNow;
+                }
+
+                SourceStoreManager.SaveSystemWingetMirrorStore(_appRoot, _store);
+            }
+
+            return autoPinResult;
+        }
+
+        var record = new SourceRecord
         {
             Name = name,
             Kind = kind,
-            Arg = arg,
+            Arg = normalizedArg,
             Identifier = name,
-            TrustLevel = NormalizeSourceTrustLevel(trustLevel),
+            TrustLevel = kind == SourceKind.HomebrewPreIndexed ? "Trusted" : NormalizeSourceTrustLevel(trustLevel),
             Explicit = explicitSource,
             Priority = priority,
-        });
+            Publisher = validatedPublisher,
+            TrustedCa = normalizedTrustedCa,
+            CertThumbprints = normalizedThumbprints,
+            ArtifactSigningPublisherIds = normalizedPublisherIds,
+        };
+
+        if (autoPinDownloaded is not null && autoPinVerified is not null)
+        {
+            PreIndexedSource.CommitVerifiedMsix(
+                record,
+                autoPinDownloaded.Candidate,
+                autoPinDownloaded.Bytes,
+                autoPinVerified.IndexBytes,
+                _appRoot,
+                identifierKeyed: false);
+            record.SourceVersion = autoPinDownloaded.SourceVersion;
+            record.ETag = autoPinDownloaded.ETag;
+            record.LastModified = autoPinDownloaded.LastModified;
+            record.LastUpdate = DateTime.UtcNow;
+        }
+
+        _store.Sources.Add(record);
         SourceStoreManager.Save(_store, _appRoot);
+        return autoPinResult;
     }
 
-    public void EditSource(string name, bool? explicitSource = null, string? trustLevel = null)
+    public SourceAutoPinResult? EditSource(
+        string name,
+        bool? explicitSource = null,
+        string? trustLevel = null,
+        SourceSigningPinOptions? signingPins = null,
+        bool clearSigningPins = false)
     {
-        if (UsesSystemWingetSources)
+        var hasPinEdit = signingPins is { } pinOptions && (pinOptions.HasAnyOption || pinOptions.Publisher is not null);
+        if (clearSigningPins && hasPinEdit)
+            throw new InvalidOperationException("Do not combine --clear-signing-pins with signing pin options.");
+
+        if (signingPins is { AutoPin: true } &&
+            (signingPins.CertThumbprints.Count > 0 || signingPins.ArtifactSigningPublisherIds.Count > 0))
+        {
+            throw new InvalidOperationException(
+                "Do not combine --auto-pin with explicit --cert-thumbprint or --artifact-signing-publisher-id.");
+        }
+
+        if (_sourceMode == EffectiveSourceMode.SystemWingetDirect)
+            throw new InvalidOperationException("Editing system WinGet sources is not supported by winget source commands.");
+
+        if (MirrorsSystemWingetSources && (explicitSource.HasValue || !string.IsNullOrWhiteSpace(trustLevel)))
             throw new InvalidOperationException("Editing system WinGet sources is not supported by winget source commands.");
 
         var source = _store.Sources.FirstOrDefault(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase))
             ?? throw new InvalidOperationException($"Source '{name}' not found.");
+
+        if ((hasPinEdit || clearSigningPins) && source.Kind == SourceKind.Rest)
+        {
+            throw new InvalidOperationException(
+                "Code signing pinning is only supported for MSIX pre-indexed sources (Microsoft.PreIndexed.Package and Pinget.PreIndexed.Homebrew).");
+        }
+
+        SourceAutoPinResult? autoPinResult = null;
+        var signingPinsChanged = false;
+
+        if (clearSigningPins)
+        {
+            source.CertThumbprints = [];
+            source.ArtifactSigningPublisherIds = [];
+            if (source.Kind != SourceKind.HomebrewPreIndexed)
+            {
+                source.Publisher = null;
+                source.TrustedCa = [];
+            }
+
+            signingPinsChanged = true;
+        }
+        else if (hasPinEdit)
+        {
+            var pins = signingPins!;
+            var newThumbprints = pins.CertThumbprints.Count > 0
+                ? MsixSignatureVerification.NormalizeCertThumbprints(pins.CertThumbprints)
+                : null;
+            var newPublisherIds = pins.ArtifactSigningPublisherIds.Count > 0
+                ? MsixSignatureVerification.NormalizeArtifactSigningPublisherIds(pins.ArtifactSigningPublisherIds)
+                : null;
+            var newTrustedCa = pins.TrustedCa.Count > 0
+                ? MsixSignatureVerification.NormalizeTrustedCaPaths(pins.TrustedCa)
+                : null;
+            var newPublisher = pins.Publisher is not null
+                ? MsixSignatureVerification.ValidatePublisher(pins.Publisher)
+                : null;
+
+            if (pins.AutoPin)
+            {
+                var effectiveTrustedCa = newTrustedCa ?? source.TrustedCa;
+                var effectivePublisher = newPublisher ?? source.Publisher;
+                (autoPinResult, _, _) = DownloadAndVerifyForAutoPin(
+                    source.Arg,
+                    source.Kind,
+                    effectivePublisher,
+                    effectiveTrustedCa);
+
+                if (autoPinResult.PinKind == SourceSigningPinKind.ArtifactSigningPublisherId)
+                {
+                    source.ArtifactSigningPublisherIds = [autoPinResult.PinValue];
+                    source.CertThumbprints = [];
+                }
+                else
+                {
+                    source.CertThumbprints = [autoPinResult.PinValue];
+                    source.ArtifactSigningPublisherIds = [];
+                }
+
+                if (newTrustedCa is not null)
+                    source.TrustedCa = newTrustedCa;
+
+                if (newPublisher is not null)
+                    source.Publisher = newPublisher;
+                else if (source.Kind == SourceKind.HomebrewPreIndexed && string.IsNullOrWhiteSpace(source.Publisher))
+                    source.Publisher = autoPinResult.SignerSubject;
+
+                signingPinsChanged = true;
+            }
+            else
+            {
+                if (newThumbprints is not null)
+                    source.CertThumbprints = newThumbprints;
+                if (newPublisherIds is not null)
+                    source.ArtifactSigningPublisherIds = newPublisherIds;
+                if (newPublisher is not null)
+                    source.Publisher = newPublisher;
+                if (newTrustedCa is not null)
+                    source.TrustedCa = newTrustedCa;
+
+                signingPinsChanged = true;
+            }
+        }
 
         if (explicitSource.HasValue)
             source.Explicit = explicitSource.Value;
@@ -366,7 +622,72 @@ public class Repository : IDisposable
         if (!string.IsNullOrWhiteSpace(trustLevel))
             source.TrustLevel = NormalizeSourceTrustLevel(trustLevel);
 
-        SourceStoreManager.Save(_store, _appRoot);
+        if (signingPinsChanged)
+        {
+            source.ETag = null;
+            source.LastModified = null;
+            source.SourceVersion = null;
+        }
+
+        SaveStore();
+        return autoPinResult;
+    }
+
+    private (SourceAutoPinResult PinResult, PreIndexedSource.DownloadedMsix Downloaded, MsixSignatureVerification.MsixVerifiedSourcePackage VerifiedPackage)
+        DownloadAndVerifyForAutoPin(
+            string sourceArg,
+            SourceKind kind,
+            string? expectedPublisher,
+            IReadOnlyList<string> trustedCa)
+    {
+        var downloaded = kind == SourceKind.HomebrewPreIndexed
+            ? HomebrewPreIndexedSource.DownloadForAutoPin(_homebrewClient, sourceArg, trustedCa)
+            : PreIndexedSource.DownloadCandidateForAutoPin(_client, sourceArg, trustedCa);
+
+        Directory.CreateDirectory(_appRoot);
+        var nonce = Guid.NewGuid().ToString("N");
+        var stagedPackage = Path.Combine(_appRoot, $".autopin-{nonce}.tmp.msix");
+        var stagedIndex = Path.Combine(_appRoot, $".autopin-{nonce}.tmp.db");
+        try
+        {
+            using (var output = new FileStream(stagedPackage, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(downloaded.Bytes);
+                output.Flush(flushToDisk: true);
+            }
+
+            var (pinResult, verifiedPackage) = MsixSignatureVerification.InspectAndVerifyForAutoPin(
+                stagedPackage,
+                downloaded.Bytes,
+                kind,
+                expectedPublisher,
+                trustedCa);
+
+            using (var indexOutput = new FileStream(stagedIndex, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                indexOutput.Write(verifiedPackage.IndexBytes);
+                indexOutput.Flush(flushToDisk: true);
+            }
+
+            PreIndexedSource.ValidateSqliteIndex(stagedIndex);
+            return (pinResult, downloaded, verifiedPackage);
+        }
+        finally
+        {
+            TryDeleteStagingFile(stagedPackage);
+            TryDeleteStagingFile(stagedIndex);
+        }
+    }
+
+    private static void TryDeleteStagingFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     public void RemoveSource(string name)

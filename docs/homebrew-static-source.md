@@ -65,8 +65,9 @@ before replacing `brew.msix`. Preserve those immutable paths and permit
 ## Registering the Homebrew source
 
 Use the dedicated source type on native macOS/Linux clients; it requests only
-`brew.msix`, rejects redirects, and requires an external `psign-tool` for
-MSIX digest, signer, and trust verification. `--trusted-ca` provides explicit
+`brew.msix`, rejects redirects, and uses bundled psign libraries for
+MSIX digest, signer, and trust verification; no external verifier is needed.
+`--trusted-ca` provides explicit
 MSIX signing trust and a source-scoped TLS root fallback; it never disables
 hostname or certificate-chain validation. For the CLI:
 
@@ -75,6 +76,13 @@ pinget source add --name homebrew --arg https://packages.example.com \
   --type Pinget.PreIndexed.Homebrew \
   --publisher 'CN=Example Source Publisher' \
   --trusted-ca /path/to/test-root.cer
+
+# Or automatically verify and pin publisher + Artifact Signing publisher ID / certificate SHA-256:
+pinget source add --name homebrew --arg https://packages.example.com \
+  --type Pinget.PreIndexed.Homebrew \
+  --trusted-ca /path/to/test-root.cer \
+  --auto-pin
+
 pinget source update homebrew
 pinget search jq --source homebrew
 pinget install jq --source homebrew --silent --accept-package-agreements

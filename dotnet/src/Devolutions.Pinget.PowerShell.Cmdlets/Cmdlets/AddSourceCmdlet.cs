@@ -25,6 +25,15 @@ public sealed class AddSourceCmdlet : PSCmdlet
     public string[] TrustedCa { get; set; } = [];
 
     [Parameter(ValueFromPipelineByPropertyName = true)]
+    public string[] CertThumbprint { get; set; } = [];
+
+    [Parameter(ValueFromPipelineByPropertyName = true)]
+    public string[] ArtifactSigningPublisherId { get; set; } = [];
+
+    [Parameter(ValueFromPipelineByPropertyName = true)]
+    public SwitchParameter AutoPin { get; set; }
+
+    [Parameter(ValueFromPipelineByPropertyName = true)]
     public PSSourceTrustLevel TrustLevel { get; set; } = PSSourceTrustLevel.Default;
 
     [Parameter(ValueFromPipelineByPropertyName = true)]
@@ -36,6 +45,17 @@ public sealed class AddSourceCmdlet : PSCmdlet
     protected override void ProcessRecord()
     {
         using var client = PingetClient.Open();
-        client.AddSource(Name, Argument, Type, TrustLevel, Explicit, Priority, Publisher, TrustedCa);
+        client.AddSource(
+            Name,
+            Argument,
+            Type,
+            TrustLevel,
+            Explicit,
+            Priority,
+            Publisher,
+            TrustedCa,
+            CertThumbprint,
+            ArtifactSigningPublisherId,
+            AutoPin);
     }
 }

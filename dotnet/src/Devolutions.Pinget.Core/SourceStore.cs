@@ -273,17 +273,20 @@ internal static class SourceStoreManager
     private static string SystemWingetMirrorStorePath(string appRoot) =>
         Path.Combine(NormalizeAppRoot(appRoot), SystemWingetMirrorStoreFileName);
 
-    private static void MergeSourceCacheMetadata(SourceStore target, SourceStore prior)
+    internal static void MergeSourceCacheMetadata(SourceStore target, SourceStore prior)
     {
         foreach (var source in target.Sources)
         {
             // Sources may share an identifier (a mirror of the winget CDN carries the same package
-            // family name), so match on the argument too: ETag, Last-Modified and the source version
-            // describe what was fetched from that URL, and a source re-added elsewhere must not
-            // revalidate against them.
+            // family name), so match on the argument too: ETag, Last-Modified, the source version,
+            // and signing pins describe what was configured/fetched for that URL, and a source
+            // re-added elsewhere must not inherit them.
             var previous = prior.Sources.FirstOrDefault(candidate =>
-                string.Equals(candidate.Identifier, source.Identifier, StringComparison.OrdinalIgnoreCase) &&
-                SameSourceArgument(candidate.Arg, source.Arg));
+                    string.Equals(candidate.Identifier, source.Identifier, StringComparison.OrdinalIgnoreCase) &&
+                    SameSourceArgument(candidate.Arg, source.Arg))
+                ?? prior.Sources.FirstOrDefault(candidate =>
+                    string.Equals(candidate.Name, source.Name, StringComparison.OrdinalIgnoreCase) &&
+                    SameSourceArgument(candidate.Arg, source.Arg));
             if (previous is null)
                 continue;
 
@@ -291,6 +294,14 @@ internal static class SourceStoreManager
             source.SourceVersion = previous.SourceVersion;
             source.ETag = previous.ETag;
             source.LastModified = previous.LastModified;
+            if (!string.IsNullOrWhiteSpace(previous.Publisher))
+                source.Publisher = previous.Publisher;
+            if (previous.TrustedCa.Count > 0)
+                source.TrustedCa = [.. previous.TrustedCa];
+            if (previous.CertThumbprints.Count > 0)
+                source.CertThumbprints = [.. previous.CertThumbprints];
+            if (previous.ArtifactSigningPublisherIds.Count > 0)
+                source.ArtifactSigningPublisherIds = [.. previous.ArtifactSigningPublisherIds];
         }
     }
 

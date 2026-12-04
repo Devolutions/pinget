@@ -123,7 +123,7 @@ The publisher mirrors bottle bytes unchanged and produces a Homebrew-only
 Both repositories route native install, list, repair, upgrade, and uninstall
 through managed receipts. Linux relocates ELF RUNPATH/interpreters with
 `patchelf`; macOS uses `otool`, `install_name_tool`, and ad-hoc `codesign`.
-Source updates require `psign-tool`, the expected `Pinget.HomebrewSource`
+Source updates use bundled psign libraries and require the expected `Pinget.HomebrewSource`
 identity/publisher, and explicit signing trust anchors before cache activation.
 Real jq/oniguruma signed-source installation has been executed through both
 CLIs on Linux x64 and macOS x64/arm64. Windows acceptance covers publishing

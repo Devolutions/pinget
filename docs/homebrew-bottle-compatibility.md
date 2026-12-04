@@ -19,7 +19,7 @@ tampered signed source updates without changing the active cache.
 | Bottle classes | `any`, `any_skip_relocation`, and target-matched fixed-cellar paths | Unknown or cross-target fixed cellars |
 | Archive handling | Digest verification, unchanged mirroring, bounded extraction, contained regular files/directories/links, executable modes, bounded internal symlink chains | Traversal, escaping/dangling/cyclic or over-31-link chains, special devices/FIFOs, hooks |
 | Relocation | UTF-8 text/placeholders; dynamic ELF RUNPATH and host interpreter (static ELF left unchanged); Mach-O dependency names, rpaths, IDs and ad-hoc signing; known fixed-cellar prefixes | Arbitrary embedded binary paths, application bundles, general formula-specific patching |
-| Static publishing | Homebrew-only snapshots, mirrored bytes, preindexed DB in signed `brew.msix`, external Psign verification | REST serving, mixed Homebrew/Windows snapshots |
+| Static publishing | Homebrew-only snapshots, mirrored bytes, preindexed DB in signed `brew.msix`, in-process psign verification | REST serving, mixed Homebrew/Windows snapshots |
 | Source update | `brew.msix` only, no redirects, digest/trust/signer identity/EKU checks before index activation | Windows Homebrew source clients, unsigned sources, implicit private root installation, acceptance of failed updates |
 | Client operations | Native install/list/upgrade/repair/uninstall, shared receipts, dependency ordering, journaled per-formula transactions with crash recovery shared by both runtimes, ownership checks | Homebrew/Ruby, system-prefix installation, arbitrary installer arguments, uninstall-previous, atomic dependency-closure transactions |
 
@@ -50,7 +50,7 @@ flat, lowercase SHA-256-named `.tar.gz` file in the sibling `bottles/` input
 directory. It rechecks the digest, includes the unchanged bytes in the
 immutable snapshot and published destination, and selects `brew.msix` for the
 Homebrew-only profile. Mixed Homebrew/Windows snapshots are rejected. The
-source update path requires `psign-tool` and explicit publisher/trust
+source update path uses bundled psign libraries and requires explicit publisher/trust
 configuration. Successful cryptographic acceptance has been exercised using
 a disposable code-signing PKI and a loopback static HTTPS host.
 

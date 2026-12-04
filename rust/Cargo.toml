@@ -7,6 +7,10 @@ members = [
 ]
 resolver = "3"
 
+[workspace.dependencies]
+psign-core = "0.10.0"
+psign-signing = "0.10.0"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 invalid_reference_casting = "warn"

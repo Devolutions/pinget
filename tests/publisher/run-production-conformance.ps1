@@ -265,8 +265,17 @@ Assert-VerifiedReport $rustVerifyDotnet $dotnetBuildId 'Rust verify of .NET snap
 $rustDoctor = ConvertFrom-PingetJson (Invoke-Pinget 'Rust' ($common + @('doctor'))) 'Rust doctor'
 $dotnetDoctor = ConvertFrom-PingetJson (Invoke-Pinget 'Dotnet' ($common + @('doctor'))) '.NET doctor'
 foreach ($doctorReport in @($rustDoctor, $dotnetDoctor)) {
-    Assert-ReportFields $doctorReport @('operatingSystem', 'psignToolPath', 'nativeMsZipAvailable') 'doctor'
-    if ([string]::IsNullOrWhiteSpace($doctorReport.operatingSystem) -or -not $doctorReport.nativeMsZipAvailable) {
+    Assert-ReportFields $doctorReport @(
+        'operatingSystem', 'psignToolPath', 'signatureVerificationBackend', 'codeSigningBackend',
+        'signedPublishAvailable', 'builtInSigningAvailable', 'nativeMsZipAvailable'
+    ) 'doctor'
+    if ([string]::IsNullOrWhiteSpace($doctorReport.operatingSystem) -or
+        $null -ne $doctorReport.psignToolPath -or
+        [string]::IsNullOrWhiteSpace($doctorReport.signatureVerificationBackend) -or
+        [string]::IsNullOrWhiteSpace($doctorReport.codeSigningBackend) -or
+        -not $doctorReport.signedPublishAvailable -or
+        -not $doctorReport.builtInSigningAvailable -or
+        -not $doctorReport.nativeMsZipAvailable) {
         throw "Unexpected doctor report: $($doctorReport | ConvertTo-Json -Compress)"
     }
 }

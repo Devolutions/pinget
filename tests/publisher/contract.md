@@ -121,27 +121,40 @@ pinget repository build --input <manifest-directory> --state <work-directory>
 pinget repository diff --input <manifest-directory> --state <work-directory>
 pinget repository status --state <work-directory>
 pinget repository verify --state <work-directory> [--build <build-id>]
-pinget repository verify --destination <published-directory> [--psign-tool <path>] [--trusted-ca <certificate>...]
-pinget repository doctor [--psign-tool <path>]
+pinget repository verify --destination <published-directory> [--trusted-ca <certificate>...]
+pinget repository doctor
 pinget repository package --state <work-directory> [--build <build-id>] `
   --name <stable-msix-identity> --publisher <certificate-subject> --version <four-part-version> `
-  --msix <output-msix-file> [--destination <published-directory>]
+  --msix <output-msix-file> [--destination <published-directory>] [<psign-signing-options>...]
+pinget repository sign [<psign-signing-options>...] (<msix-file> | --msix <msix-file>)
 pinget repository publish --state <work-directory> [--build <build-id>] `
-  --destination <published-directory> --msix <msix-file> `
-  [--unsigned-development] [--psign-tool <path>] [--trusted-ca <certificate>...]
+  --destination <published-directory> `
+  (--msix <msix-file> | --name <stable-msix-identity> --publisher <certificate-subject> --version <four-part-version>) `
+  [<psign-signing-options>...] [--unsigned-development] [--trusted-ca <certificate>...]
 ```
 
 The `build` command creates a snapshot; it does not package, publish or sign an
-MSIX. The `package` command writes the unsigned MSIX to the requested path for
-external signing (for example via `psign-tool`). Snapshot profiles are derived
-from their manifests: Homebrew-only snapshots require the package output and
-signed publish input to be named `brew.msix`; Windows snapshots retain the
-`source2.msix` root name regardless of the input basename. The ownership
-marker records the profile and root name. This does not establish a verified
-Homebrew client or native lifecycle. Test harnesses may pass a built CLI
-executable or an already-built .NET CLI assembly, but must preserve these
-argument meanings. This command contract is a Pinget implementation
-expectation and is not part of the upstream WinGet format.
+MSIX. The `package` command writes an unsigned MSIX by default (for external
+signing via `psign-tool`), or signs it in-process when `psign-tool`-compatible
+signing options are passed. The `sign` command signs an MSIX package in-process.
+The `publish` command accepts either a pre-packaged `--msix` (pre-signed
+externally, unsigned with built-in signing options, or `--unsigned-development`)
+or inline `--name`/`--publisher`/`--version` with built-in signing options for
+single-step publication without an external tool. Response files (`@file.rsp`)
+are expanded for `repository` commands using `psign-tool` rules. Snapshot
+profiles are derived from their manifests: Homebrew-only snapshots require the
+package output and signed publish input to be named `brew.msix`; Windows
+snapshots retain the `source2.msix` root name regardless of the input basename.
+The ownership marker records the profile and root name. This does not establish
+a verified Homebrew client or native lifecycle. Test harnesses may pass a built
+CLI executable or an already-built .NET CLI assembly, but must preserve these
+argument meanings. This command contract is a Pinget implementation expectation
+and is not part of the upstream WinGet format.
+
+Both signature verification and portable code signing are in-process in both
+implementations. The legacy `--psign-tool` argument is accepted but ignored,
+and the `psignToolPath` doctor field is always null. External signing via
+`psign-tool` remains supported as an optional separate step.
 
 ## Production publisher cross-language contract (tested separately)
 
@@ -193,7 +206,7 @@ do not return a success report):
 | `repository diff` | `lastBuildId`, `published`, `added`, `changed`, `removed` |
 | `repository status` | `lastBuildId`, `lastPublishedBuildId`, `buildCount`, `lastBuildTimestamp` |
 | `repository verify` / successful `repository publish` | `valid`, `subject`, `artifactCount`, `buildId` |
-| `repository doctor` | `operatingSystem`, `psignToolPath`, `nativeMsZipAvailable` |
+| `repository doctor` | `operatingSystem`, `psignToolPath`, `signatureVerificationBackend`, `codeSigningBackend`, `signedPublishAvailable`, `builtInSigningAvailable`, `nativeMsZipAvailable` |
 
 `doctor.operatingSystem` is informational and is intentionally not compared
 between platforms/implementations. `snapshotDirectory` is absolute. Build

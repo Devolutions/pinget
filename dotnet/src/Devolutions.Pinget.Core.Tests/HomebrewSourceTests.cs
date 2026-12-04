@@ -99,7 +99,7 @@ public sealed class HomebrewSourceTests
     }
 
     [Fact]
-    public void UpdateRequestsOnlyBrewMsixAndPreservesCacheWhenPsignIsMissing()
+    public void UpdateRequestsOnlyBrewMsixAndPreservesCacheWhenSignatureIsInvalid()
     {
         if (OperatingSystem.IsWindows())
             return;
@@ -134,12 +134,80 @@ public sealed class HomebrewSourceTests
         var error = Assert.Throws<InvalidOperationException>(() =>
             HomebrewPreIndexedSource.Update(client, source, temp.Path, missingPsign));
 
-        Assert.Contains("psign-tool does not exist", error.Message, StringComparison.Ordinal);
+        Assert.Contains("signature verification failed", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("psign-tool", error.Message, StringComparison.Ordinal);
         Assert.Equal(["/brew/brew.msix"], requests);
         Assert.Equal(oldIndex, File.ReadAllBytes(PreIndexedSource.IndexPath(source, temp.Path)));
         Assert.Equal(oldPackage, File.ReadAllBytes(Path.Combine(stateDir, "brew.msix")));
         Assert.Empty(Directory.GetFiles(stateDir, "*.tmp"));
     }
+
+    [Theory]
+    [InlineData("signed.msix")]
+    [InlineData("expired-timestamped.msix")]
+    public void VerifyMsix_UsesBundledVerifierAndAcceptsTrustedSignatures(string name)
+    {
+        var index = HomebrewPreIndexedSource.VerifyMsix(SignatureFixture(name), SignedSource());
+        Assert.True(index.AsSpan().StartsWith("SQLite format 3"u8));
+    }
+
+    [Theory]
+    [InlineData("expired.msix")]
+    [InlineData("expired-invalid-timestamp.msix")]
+    [InlineData("expired-untrusted-timestamp.msix")]
+    [InlineData("expired-signing-time-only.msix")]
+    public void VerifyMsix_RejectsExpiredSignerWithoutTrustedTimestamp(string name)
+    {
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            HomebrewPreIndexedSource.VerifyMsix(SignatureFixture(name), SignedSource()));
+        Assert.Contains("timestamp", error.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void VerifyMsix_RejectsMissingCodeSigningEkuAndWrongPublisher()
+    {
+        var missingEku = Assert.Throws<InvalidOperationException>(() =>
+            HomebrewPreIndexedSource.VerifyMsix(SignatureFixture("no-code-signing-eku.msix"), SignedSource()));
+        Assert.Contains("Code Signing", missingEku.Message, StringComparison.Ordinal);
+        var source = SignedSource();
+        source.Publisher = "CN=Other";
+        var mismatch = Assert.Throws<InvalidOperationException>(() =>
+            HomebrewPreIndexedSource.VerifyMsix(SignatureFixture("signed.msix"), source));
+        Assert.Contains("publisher does not match", mismatch.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void VerifyMsix_RejectsUntrustedRootAndTamperedPackage()
+    {
+        var source = SignedSource();
+        source.TrustedCa = [SignatureFixture("unrelated-root.cer")];
+        var untrusted = Assert.Throws<InvalidOperationException>(() =>
+            HomebrewPreIndexedSource.VerifyMsix(SignatureFixture("signed.msix"), source));
+        Assert.Contains("signature verification failed", untrusted.Message, StringComparison.Ordinal);
+        using var temp = new TemporaryDirectory();
+        var package = Path.Combine(temp.Path, "tampered.msix");
+        File.Copy(SignatureFixture("signed.msix"), package);
+        using (var archive = ZipFile.Open(package, ZipArchiveMode.Update))
+        {
+            archive.GetEntry("Public/index.db")!.Delete();
+            using var stream = archive.CreateEntry("Public/index.db").Open();
+            stream.Write("tampered"u8);
+        }
+        Assert.Throws<InvalidOperationException>(() => HomebrewPreIndexedSource.VerifyMsix(package, SignedSource()));
+    }
+
+    private static SourceRecord SignedSource() => new()
+    {
+        Name = "homebrew",
+        Kind = SourceKind.HomebrewPreIndexed,
+        Arg = "https://packages.example.test/brew",
+        Identifier = "homebrew",
+        Publisher = "CN=Pinget Signer",
+        TrustedCa = [SignatureFixture("root.cer")],
+    };
+
+    private static string SignatureFixture(string name) =>
+        Path.Combine(AppContext.BaseDirectory, "Fixtures", "Signatures", name);
 
     private static byte[] BuildUnsignedMsix()
     {

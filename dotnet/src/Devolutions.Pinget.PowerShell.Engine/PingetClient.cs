@@ -49,6 +49,8 @@ public sealed class PingetClient : IDisposable
                 TrustLevel = string.IsNullOrWhiteSpace(source.TrustLevel) ? "None" : source.TrustLevel,
                 Publisher = source.Publisher,
                 TrustedCa = source.TrustedCa.ToArray(),
+                CertThumbprints = source.CertThumbprints.ToArray(),
+                ArtifactSigningPublisherIds = source.ArtifactSigningPublisherIds.ToArray(),
                 Explicit = source.Explicit,
                 Priority = source.Priority,
                 Identifier = source.Identifier,
@@ -66,24 +68,44 @@ public sealed class PingetClient : IDisposable
         bool explicitSource,
         int priority,
         string? publisher = null,
-        IReadOnlyList<string>? trustedCa = null)
+        IReadOnlyList<string>? trustedCa = null,
+        IReadOnlyList<string>? certThumbprints = null,
+        IReadOnlyList<string>? artifactSigningPublisherIds = null,
+        bool autoPin = false)
     {
         var kind = ParseSourceKind(type);
         if (kind == SourceKind.HomebrewPreIndexed)
         {
-            if (string.IsNullOrWhiteSpace(publisher))
-                throw new InvalidOperationException("-Publisher is required for Pinget Homebrew sources.");
+            if (string.IsNullOrWhiteSpace(publisher) && !autoPin)
+                throw new InvalidOperationException("-Publisher or -AutoPin is required for Pinget Homebrew sources.");
             if (trustLevel != PSSourceTrustLevel.Default || explicitSource || priority != 0)
                 throw new InvalidOperationException("-TrustLevel, -Explicit, and -Priority are not supported for Pinget Homebrew sources.");
-            _repository.AddHomebrewSource(name, argument, publisher, trustedCa ?? []);
-            return;
         }
-        if (publisher is not null || trustedCa is { Count: > 0 })
-            throw new InvalidOperationException("-Publisher and -TrustedCa are only valid for Pinget Homebrew sources.");
 
-        _repository.AddSource(name, argument, kind,
+        var hasSigningPins = publisher is not null ||
+            trustedCa is { Count: > 0 } ||
+            certThumbprints is { Count: > 0 } ||
+            artifactSigningPublisherIds is { Count: > 0 } ||
+            autoPin;
+        var signingPins = hasSigningPins
+            ? new SourceSigningPinOptions
+            {
+                Publisher = publisher,
+                TrustedCa = trustedCa ?? [],
+                CertThumbprints = certThumbprints ?? [],
+                ArtifactSigningPublisherIds = artifactSigningPublisherIds ?? [],
+                AutoPin = autoPin,
+            }
+            : null;
+
+        _ = _repository.AddSource(
+            name,
+            argument,
+            kind,
             trustLevel == PSSourceTrustLevel.Default ? "None" : trustLevel.ToString(),
-            explicitSource, priority);
+            explicitSource,
+            priority,
+            signingPins);
     }
 
     public void RemoveSource(string name) => _repository.RemoveSource(name);

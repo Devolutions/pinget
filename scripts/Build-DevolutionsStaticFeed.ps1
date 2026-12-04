@@ -32,6 +32,8 @@ param(
 
     [string] $TimestampUrl,
 
+    [switch] $UseExternalPsignTool,
+
     [string[]] $PsignSignArguments = @(),
 
     [string[]] $TrustedCaPaths = @(),
@@ -133,17 +135,21 @@ if (-not (Test-Path -LiteralPath $pingetFullPath -PathType Leaf)) {
     throw "Pinget CLI does not exist: $pingetFullPath"
 }
 
-if ([string]::IsNullOrWhiteSpace($PsignToolPath)) {
-    $cmd = Get-Command psign-tool.exe -ErrorAction SilentlyContinue
-    if ($null -eq $cmd) { $cmd = Get-Command psign-tool.cmd -ErrorAction SilentlyContinue }
-    if ($null -eq $cmd) {
-        throw 'psign-tool was not found. Pass -PsignToolPath or install Devolutions.Psign.Tool.'
+$needsExternalPsignTool = $GenerateTestPki -or $UseExternalPsignTool -or ($PsignSignArguments.Count -gt 0)
+$psignFullPath = $null
+if ($needsExternalPsignTool) {
+    if ([string]::IsNullOrWhiteSpace($PsignToolPath)) {
+        $cmd = Get-Command psign-tool.exe -ErrorAction SilentlyContinue
+        if ($null -eq $cmd) { $cmd = Get-Command psign-tool.cmd -ErrorAction SilentlyContinue }
+        if ($null -eq $cmd) {
+            throw 'psign-tool was not found. Pass -PsignToolPath or install Devolutions.Psign.Tool (or omit -UseExternalPsignTool/-GenerateTestPki/-PsignSignArguments to use built-in Pinget signing).'
+        }
+        $PsignToolPath = $cmd.Source
     }
-    $PsignToolPath = $cmd.Source
-}
-$psignFullPath = [System.IO.Path]::GetFullPath($PsignToolPath)
-if (-not (Test-Path -LiteralPath $psignFullPath -PathType Leaf)) {
-    throw "psign-tool does not exist: $psignFullPath"
+    $psignFullPath = [System.IO.Path]::GetFullPath($PsignToolPath)
+    if (-not (Test-Path -LiteralPath $psignFullPath -PathType Leaf)) {
+        throw "psign-tool does not exist: $psignFullPath"
+    }
 }
 
 $workFullPath = [System.IO.Path]::GetFullPath($WorkspaceDirectory)
@@ -386,24 +392,76 @@ try {
         -BuildId ([string]$buildReport.buildId) `
         -RotatedSigningAuthority $mintedNewSigningAuthority
 
-    $stagedDir = Join-Path $workFullPath 'staged'
-    New-Item -ItemType Directory -Path $stagedDir -Force | Out-Null
-    $stagedMsix = Join-Path $stagedDir 'source2.msix'
+    $packageReport = $null
+    $publishReport = $null
 
-    $packageRaw = & $pingetFullPath --output json repository package `
-        --state $stateDir `
-        --build $buildReport.buildId `
-        --name $PackageName `
-        --publisher $Publisher `
-        --version $effectivePackageVersion `
-        --msix $stagedMsix `
-        --destination $siteDir
-    if ($LASTEXITCODE -ne 0) { throw "pinget repository package failed." }
-    $packageReport = $packageRaw | ConvertFrom-Json
+    if ($UseExternalPsignTool -or $PsignSignArguments.Count -gt 0) {
+        $stagedDir = Join-Path $workFullPath 'staged'
+        New-Item -ItemType Directory -Path $stagedDir -Force | Out-Null
+        $stagedMsix = Join-Path $stagedDir 'source2.msix'
 
-    if ($PsignSignArguments.Count -gt 0) {
-        $customSignArgs = [string[]]($PsignSignArguments + @($stagedMsix))
-        $null = Invoke-ResponseFileTool -ToolPath $psignFullPath -Arguments $customSignArgs
+        $packageRaw = & $pingetFullPath --output json repository package `
+            --state $stateDir `
+            --build $buildReport.buildId `
+            --name $PackageName `
+            --publisher $Publisher `
+            --version $effectivePackageVersion `
+            --msix $stagedMsix `
+            --destination $siteDir
+        if ($LASTEXITCODE -ne 0) { throw "pinget repository package failed." }
+        $packageReport = $packageRaw | ConvertFrom-Json
+
+        if ($PsignSignArguments.Count -gt 0) {
+            $customSignArgs = [string[]]($PsignSignArguments + @($stagedMsix))
+            $null = Invoke-ResponseFileTool -ToolPath $psignFullPath -Arguments $customSignArgs
+        }
+        else {
+            $pfxFullPath = [System.IO.Path]::GetFullPath($SigningPfxPath)
+            if (-not (Test-Path -LiteralPath $pfxFullPath -PathType Leaf)) {
+                throw "Signing PFX does not exist: $pfxFullPath"
+            }
+            $signPassword = [Environment]::GetEnvironmentVariable($SigningPasswordEnvironmentVariable)
+            if ($null -eq $signPassword) {
+                throw "Signing password environment variable '$SigningPasswordEnvironmentVariable' is not set."
+            }
+            $signArgs = [System.Collections.Generic.List[string]]::new()
+            $signArgs.AddRange([string[]]@(
+                '--mode', 'portable', 'sign',
+                '--pfx', $pfxFullPath,
+                "--password=$signPassword",
+                '--digest', 'sha256'
+            ))
+            if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) {
+                $signArgs.Add('--timestamp-url')
+                $signArgs.Add($TimestampUrl)
+                $signArgs.Add('--timestamp-digest')
+                $signArgs.Add('sha256')
+            }
+            $signArgs.Add($stagedMsix)
+            try {
+                $null = Invoke-ResponseFileTool -ToolPath $psignFullPath -Arguments $signArgs.ToArray() -SecretsToRedact @($signPassword)
+            }
+            finally {
+                $signPassword = $null
+            }
+        }
+
+        $publishArgs = [System.Collections.Generic.List[string]]::new()
+        $publishArgs.AddRange([string[]]@(
+            '--output', 'json', 'repository', 'publish',
+            '--state', $stateDir,
+            '--build', $buildReport.buildId,
+            '--destination', $siteDir,
+            '--msix', $stagedMsix
+        ))
+        foreach ($ca in $TrustedCaPaths) {
+            $publishArgs.Add('--trusted-ca')
+            $publishArgs.Add([System.IO.Path]::GetFullPath($ca))
+        }
+
+        $publishRaw = & $pingetFullPath @publishArgs
+        if ($LASTEXITCODE -ne 0) { throw "pinget repository publish failed." }
+        $publishReport = $publishRaw | ConvertFrom-Json
     }
     else {
         $pfxFullPath = [System.IO.Path]::GetFullPath($SigningPfxPath)
@@ -414,51 +472,66 @@ try {
         if ($null -eq $signPassword) {
             throw "Signing password environment variable '$SigningPasswordEnvironmentVariable' is not set."
         }
-        $signArgs = [System.Collections.Generic.List[string]]::new()
-        $signArgs.AddRange([string[]]@(
-            '--mode', 'portable', 'sign',
-            '--pfx', $pfxFullPath,
-            "--password=$signPassword",
-            '--digest', 'sha256'
-        ))
-        if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) {
-            $signArgs.Add('--timestamp-url')
-            $signArgs.Add($TimestampUrl)
-            $signArgs.Add('--timestamp-digest')
-            $signArgs.Add('sha256')
+        $tempBase = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            Join-Path $env:LOCALAPPDATA 'Temp'
         }
-        $signArgs.Add($stagedMsix)
+        else {
+            [System.IO.Path]::GetTempPath()
+        }
+        $rspDir = Join-Path $tempBase ("pinget-pub-rsp-" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $rspDir -Force | Out-Null
+        $rspPath = Join-Path $rspDir 'sign.rsp'
         try {
-            $null = Invoke-ResponseFileTool -ToolPath $psignFullPath -Arguments $signArgs.ToArray() -SecretsToRedact @($signPassword)
+            $rspArgs = [System.Collections.Generic.List[string]]::new()
+            $rspArgs.AddRange([string[]]@(
+                '--pfx', $pfxFullPath,
+                "--password=$signPassword",
+                '--digest', 'sha256'
+            ))
+            if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) {
+                $rspArgs.Add('--timestamp-url')
+                $rspArgs.Add($TimestampUrl)
+                $rspArgs.Add('--timestamp-digest')
+                $rspArgs.Add('sha256')
+            }
+            $rspLines = foreach ($arg in $rspArgs) {
+                if ($arg.IndexOfAny([char[]]@("`r", "`n")) -ge 0) {
+                    throw 'Signing response-file argument must not contain CR or LF line breaks.'
+                }
+                '"' + $arg.Replace('"', '""') + '"'
+            }
+            [System.IO.File]::WriteAllText($rspPath, ($rspLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+
+            $publishArgs = [System.Collections.Generic.List[string]]::new()
+            $publishArgs.AddRange([string[]]@(
+                '--output', 'json', 'repository', 'publish',
+                '--state', $stateDir,
+                '--build', $buildReport.buildId,
+                '--destination', $siteDir,
+                '--name', $PackageName,
+                '--publisher', $Publisher,
+                '--version', $effectivePackageVersion,
+                "@$rspPath"
+            ))
+            foreach ($ca in $TrustedCaPaths) {
+                $publishArgs.Add('--trusted-ca')
+                $publishArgs.Add([System.IO.Path]::GetFullPath($ca))
+            }
+
+            $publishRaw = & $pingetFullPath @publishArgs
+            if ($LASTEXITCODE -ne 0) { throw "pinget repository publish failed." }
+            $publishReport = $publishRaw | ConvertFrom-Json
         }
         finally {
             $signPassword = $null
+            Remove-Item -LiteralPath $rspDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-
-    $publishArgs = [System.Collections.Generic.List[string]]::new()
-    $publishArgs.AddRange([string[]]@(
-        '--output', 'json', 'repository', 'publish',
-        '--state', $stateDir,
-        '--build', $buildReport.buildId,
-        '--destination', $siteDir,
-        '--msix', $stagedMsix,
-        '--psign-tool', $psignFullPath
-    ))
-    foreach ($ca in $TrustedCaPaths) {
-        $publishArgs.Add('--trusted-ca')
-        $publishArgs.Add([System.IO.Path]::GetFullPath($ca))
-    }
-
-    $publishRaw = & $pingetFullPath @publishArgs
-    if ($LASTEXITCODE -ne 0) { throw "pinget repository publish failed." }
-    $publishReport = $publishRaw | ConvertFrom-Json
 
     $verifyDestArgs = [System.Collections.Generic.List[string]]::new()
     $verifyDestArgs.AddRange([string[]]@(
         '--output', 'json', 'repository', 'verify',
-        '--destination', $siteDir,
-        '--psign-tool', $psignFullPath
+        '--destination', $siteDir
     ))
     foreach ($ca in $TrustedCaPaths) {
         $verifyDestArgs.Add('--trusted-ca')

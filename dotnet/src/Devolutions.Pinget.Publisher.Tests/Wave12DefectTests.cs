@@ -293,51 +293,47 @@ public sealed class Wave12DefectTests
     [Fact]
     public void Verify_SupersededPackageWithExpiredCertificate_ChecksOnlyDigestsAndSigner()
     {
-        const string subject = "CN=Pinget Wave12 Signer";
+        const string subject = "CN=Pinget Signer";
         var expired = CreateCertificate(subject, DateTimeOffset.UtcNow.AddDays(-3), DateTimeOffset.UtcNow.AddDays(-2));
         PsignTool.CheckSigningCertificate(expired, subject, requireCurrentValidity: false);
         Assert.Throws<PublisherException>(() => PsignTool.CheckSigningCertificate(expired, subject));
         Assert.Throws<PublisherException>(() => PsignTool.CheckSigningCertificate(expired, "CN=Someone Else", requireCurrentValidity: false));
-        if (!OperatingSystem.IsWindows())
-            return;
-
-        using var temp = new TempDirectory();
-        var log = Path.Combine(temp.Path, "psign.log");
-        var tool = Path.Combine(temp.Path, "fake-psign-tool.cmd");
-        File.WriteAllText(
-            tool,
-            string.Join(
-                "\r\n",
-                [
-                    "@echo off",
-                    "setlocal DisableDelayedExpansion",
-                    "set \"RSP=%~1\"",
-                    $"type \"%RSP:~1%\" >> \"{log}\"",
-                    $"echo {{\"signers\":[{{\"signer_certificate_der_base64\":\"{Convert.ToBase64String(expired)}\"}}]}}",
-                    "exit /b 0",
-                ]) + "\r\n",
-            Utf8);
-        var package = Path.Combine(temp.Path, "source2.msix");
-        using (var archive = ZipFile.Open(package, ZipArchiveMode.Create))
-        {
-            using var stream = archive.CreateEntry("AppxSignature.p7x").Open();
-            stream.Write("PKCX"u8);
-        }
-
-        PsignTool.Verify(tool, package, subject, [], SignaturePolicy.Superseded);
-        var calls = File.ReadAllText(log);
-        Assert.Contains("verify-msix", calls, StringComparison.Ordinal);
-        Assert.Contains("inspect-pkcs7", calls, StringComparison.Ordinal);
-        Assert.DoesNotContain("--policy", calls, StringComparison.Ordinal);
-        Assert.DoesNotContain("trust-verify-msix", calls, StringComparison.Ordinal);
-
-        PsignTool.Verify(tool, package, subject, [], SignaturePolicy.Published);
-        Assert.Contains("--policy", File.ReadAllText(log), StringComparison.Ordinal);
-
-        var error = Assert.Throws<PublisherException>(() => PsignTool.Verify(tool, package, subject, [], SignaturePolicy.NewlySigned));
+        var package = MsixPackageWriterTests.SignatureFixture("expired.msix");
+        PsignTool.Verify(package, subject, [], SignaturePolicy.Superseded);
+        var error = Assert.Throws<PublisherException>(() => PsignTool.Verify(package, subject, [], SignaturePolicy.NewlySigned));
         Assert.Contains("not currently valid", error.Message, StringComparison.Ordinal);
-        error = Assert.Throws<PublisherException>(() => PsignTool.Verify(tool, package, "CN=Someone Else", [], SignaturePolicy.Superseded));
+        error = Assert.Throws<PublisherException>(() => PsignTool.Verify(package, "CN=Someone Else", [], SignaturePolicy.Superseded));
         Assert.Contains("does not match", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Verify_PublishedExpiredSignerRequiresCryptographicallyTrustedTimestamp()
+    {
+        var root = MsixPackageWriterTests.SignatureFixture("root.cer");
+        PsignTool.Verify(MsixPackageWriterTests.SignatureFixture("expired-timestamped.msix"),
+            "CN=Pinget Signer", [root], SignaturePolicy.Published);
+        foreach (var name in new[] { "expired.msix", "expired-invalid-timestamp.msix", "expired-untrusted-timestamp.msix", "expired-signing-time-only.msix" })
+        {
+            var error = Assert.Throws<PublisherException>(() =>
+                PsignTool.Verify(MsixPackageWriterTests.SignatureFixture(name), "CN=Pinget Signer", [root], SignaturePolicy.Published));
+            Assert.Contains("timestamp", error.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        var newlySignedError = Assert.Throws<PublisherException>(() =>
+            PsignTool.Verify(MsixPackageWriterTests.SignatureFixture("expired-timestamped.msix"),
+                "CN=Pinget Signer", [root], SignaturePolicy.NewlySigned));
+        Assert.Contains("not currently valid", newlySignedError.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Verify_ActualSignerRequiresPublisherAndCodeSigningEkuEvenWhenSuperseded()
+    {
+        var mismatch = Assert.Throws<PublisherException>(() =>
+            PsignTool.Verify(MsixPackageWriterTests.SignatureFixture("signed.msix"), "CN=Other", [], SignaturePolicy.Superseded));
+        Assert.Contains("does not match --publisher", mismatch.Message, StringComparison.Ordinal);
+        var missingEku = Assert.Throws<PublisherException>(() =>
+            PsignTool.Verify(MsixPackageWriterTests.SignatureFixture("no-code-signing-eku.msix"),
+                "CN=Pinget Signer", [], SignaturePolicy.Superseded));
+        Assert.Contains("Code Signing", missingEku.Message, StringComparison.Ordinal);
     }
 
     [Fact]

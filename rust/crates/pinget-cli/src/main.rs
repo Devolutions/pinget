@@ -10,16 +10,18 @@ use clap::{Args, Parser, Subcommand};
 use pinget_core::{
     CacheWarmResult, Documentation, InstallProgress, InstallRequest, InstallResult, Installer, InstallerMode,
     ListMatch, ListQuery, ListResponse, Manifest, PackageAgreement, PackageQuery, PinRecord, PinType, RepairRequest,
-    Repository, RepositoryOptions, SearchMatch, SearchResponse, ShowResult, SourceKind, SourceRecord,
-    SourceUpdateResult, UninstallRequest, VersionsResult, pin_blocks_upgrade,
+    Repository, RepositoryOptions, SearchMatch, SearchResponse, ShowResult, SourceAutoPinResult, SourceKind,
+    SourceRecord, SourceSigningPinKind, SourceSigningPinOptions, SourceUpdateResult, UninstallRequest, VersionsResult,
+    pin_blocks_upgrade,
 };
 use pinget_publisher::{
     BuildOptions as PublisherBuildOptions, PackageOptions as PublisherPackageOptions,
-    PublishOptions as PublisherPublishOptions,
+    PublishOptions as PublisherPublishOptions, SigningOptions as PublisherSigningOptions,
 };
 
 mod error_codes;
 mod file_hash;
+mod response_file;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UPGRADE_UNSUPPORTED_WARNING: &str = "Upgrading packages is not supported on this platform; no changes were made.";
@@ -169,7 +171,7 @@ enum Commands {
     Import(ImportArgs),
     Repository {
         #[command(subcommand)]
-        command: RepositoryCommands,
+        command: Box<RepositoryCommands>,
     },
 }
 
@@ -183,6 +185,8 @@ enum RepositoryCommands {
     Verify(RepositoryVerifyArgs),
     Package(RepositoryPackageArgs),
     Publish(RepositoryPublishArgs),
+    /// Sign an MSIX package in-process using bundled psign libraries.
+    Sign(RepositorySignArgs),
     Doctor(RepositoryDoctorArgs),
 }
 
@@ -230,10 +234,183 @@ struct RepositoryVerifyArgs {
     build: Option<String>,
     #[arg(long, conflicts_with = "build")]
     destination: Option<PathBuf>,
-    #[arg(long = "psign-tool", requires = "destination")]
+    /// Legacy compatibility option; signature verification is in-process.
+    #[arg(long = "psign-tool", requires = "destination", hide = true)]
     psign_tool: Option<PathBuf>,
     #[arg(long = "trusted-ca", requires = "destination", value_name = "CERTIFICATE")]
     trusted_ca: Vec<PathBuf>,
+}
+
+#[derive(Args, Clone, Default)]
+struct RepositorySigningArgs {
+    /// Signing mode: auto or portable (falls back to PSIGN_TOOL_MODE).
+    #[arg(long = "mode")]
+    mode: Option<String>,
+    /// PFX/PKCS#12 signing certificate file.
+    #[arg(long = "pfx", alias = "f", value_name = "FILE")]
+    pfx: Option<PathBuf>,
+    /// Password for --pfx.
+    #[arg(long = "password", alias = "p")]
+    password: Option<String>,
+    /// SHA-1 thumbprint in the portable certificate store.
+    #[arg(long = "cert-sha1", alias = "sha1")]
+    cert_sha1: Option<String>,
+    /// Portable certificate store directory (defaults to PSIGN_CERT_STORE).
+    #[arg(long = "cert-store-dir", value_name = "DIR")]
+    cert_store_dir: Option<PathBuf>,
+    /// Use machine scope in the portable certificate store.
+    #[arg(long = "machine-store", alias = "sm")]
+    machine_store: bool,
+    /// Portable certificate store name (default MY).
+    #[arg(long = "store-name", alias = "s")]
+    store_name: Option<String>,
+    /// File digest algorithm: sha256, sha384, or sha512.
+    #[arg(long = "digest", alias = "fd")]
+    digest: Option<String>,
+    /// RFC 3161 timestamp server URL.
+    #[arg(long = "timestamp-url", alias = "tr")]
+    timestamp_url: Option<String>,
+    /// Timestamp digest algorithm: sha1, sha256, sha384, or sha512.
+    #[arg(long = "timestamp-digest", alias = "td")]
+    timestamp_digest: Option<String>,
+    /// Additional intermediate/chain certificate file (repeatable).
+    #[arg(long = "additional-certs", alias = "ac", value_name = "CERTIFICATE")]
+    additional_certs: Vec<PathBuf>,
+    /// Azure Key Vault URL.
+    #[arg(long = "azure-key-vault-url", alias = "kvu")]
+    azure_key_vault_url: Option<String>,
+    /// Azure Key Vault certificate name.
+    #[arg(long = "azure-key-vault-certificate", alias = "kvc")]
+    azure_key_vault_certificate: Option<String>,
+    /// Azure Key Vault certificate version.
+    #[arg(long = "azure-key-vault-certificate-version", alias = "kvcv")]
+    azure_key_vault_certificate_version: Option<String>,
+    /// Azure Key Vault client ID.
+    #[arg(long = "azure-key-vault-client-id", alias = "kvi")]
+    azure_key_vault_client_id: Option<String>,
+    /// Azure Key Vault client secret.
+    #[arg(long = "azure-key-vault-client-secret", alias = "kvs")]
+    azure_key_vault_client_secret: Option<String>,
+    /// Azure Key Vault tenant ID.
+    #[arg(long = "azure-key-vault-tenant-id", alias = "kvt")]
+    azure_key_vault_tenant_id: Option<String>,
+    /// Azure Key Vault bearer access token.
+    #[arg(long = "azure-key-vault-accesstoken", alias = "kva")]
+    azure_key_vault_accesstoken: Option<String>,
+    /// Authenticate to Azure Key Vault with managed identity.
+    #[arg(long = "azure-key-vault-managed-identity", alias = "kvm")]
+    azure_key_vault_managed_identity: bool,
+    /// Azure Key Vault credential type.
+    #[arg(long = "azure-key-vault-credential-type")]
+    azure_key_vault_credential_type: Option<String>,
+    /// Azure AD / Entra ID authority URL.
+    #[arg(long = "azure-authority", alias = "au")]
+    azure_authority: Option<String>,
+    /// Azure Artifact Signing metadata JSON file.
+    #[arg(long = "artifact-signing-metadata", alias = "dmdf", value_name = "FILE")]
+    artifact_signing_metadata: Option<PathBuf>,
+    /// Azure Artifact Signing region.
+    #[arg(long = "artifact-signing-region")]
+    artifact_signing_region: Option<String>,
+    /// Azure Artifact Signing endpoint URL.
+    #[arg(long = "artifact-signing-endpoint")]
+    artifact_signing_endpoint: Option<String>,
+    /// Azure Artifact Signing account name.
+    #[arg(long = "artifact-signing-account-name")]
+    artifact_signing_account_name: Option<String>,
+    /// Azure Artifact Signing certificate profile name.
+    #[arg(long = "artifact-signing-profile-name")]
+    artifact_signing_profile_name: Option<String>,
+    /// Azure Artifact Signing signature algorithm.
+    #[arg(long = "artifact-signing-signature-algorithm")]
+    artifact_signing_signature_algorithm: Option<String>,
+    /// Azure Artifact Signing API version.
+    #[arg(long = "artifact-signing-api-version")]
+    artifact_signing_api_version: Option<String>,
+    /// Azure Artifact Signing correlation ID.
+    #[arg(long = "artifact-signing-correlation-id")]
+    artifact_signing_correlation_id: Option<String>,
+    /// Azure Artifact Signing bearer access token.
+    #[arg(long = "artifact-signing-access-token")]
+    artifact_signing_access_token: Option<String>,
+    /// Authenticate to Azure Artifact Signing with managed identity.
+    #[arg(long = "artifact-signing-managed-identity")]
+    artifact_signing_managed_identity: bool,
+    /// Azure Artifact Signing managed identity resource ID.
+    #[arg(long = "artifact-signing-managed-identity-resource-id")]
+    artifact_signing_managed_identity_resource_id: Option<String>,
+    /// Azure Artifact Signing credential type.
+    #[arg(long = "artifact-signing-credential-type")]
+    artifact_signing_credential_type: Option<String>,
+    /// Azure Artifact Signing tenant ID.
+    #[arg(long = "artifact-signing-tenant-id")]
+    artifact_signing_tenant_id: Option<String>,
+    /// Azure Artifact Signing client ID.
+    #[arg(long = "artifact-signing-client-id")]
+    artifact_signing_client_id: Option<String>,
+    /// Azure Artifact Signing client secret.
+    #[arg(long = "artifact-signing-client-secret")]
+    artifact_signing_client_secret: Option<String>,
+    /// Azure Artifact Signing federated token file.
+    #[arg(long = "artifact-signing-federated-token-file", value_name = "FILE")]
+    artifact_signing_federated_token_file: Option<PathBuf>,
+    /// Azure Artifact Signing authority URL.
+    #[arg(long = "artifact-signing-authority")]
+    artifact_signing_authority: Option<String>,
+    /// Override Artifact Signing endpoint base URL for testing.
+    #[arg(long = "artifact-signing-endpoint-base-url", hide = true)]
+    artifact_signing_endpoint_base_url: Option<String>,
+}
+
+impl RepositorySigningArgs {
+    fn into_optional_signing(self) -> Option<PublisherSigningOptions> {
+        let options = self.into_signing();
+        options.has_any_configuration().then_some(options)
+    }
+
+    fn into_signing(self) -> PublisherSigningOptions {
+        PublisherSigningOptions {
+            mode: self.mode,
+            pfx: self.pfx,
+            password: self.password,
+            cert_sha1: self.cert_sha1,
+            cert_store_dir: self.cert_store_dir,
+            machine_store: self.machine_store,
+            store_name: self.store_name,
+            digest: self.digest,
+            timestamp_url: self.timestamp_url,
+            timestamp_digest: self.timestamp_digest,
+            additional_certs: self.additional_certs,
+            azure_key_vault_url: self.azure_key_vault_url,
+            azure_key_vault_certificate: self.azure_key_vault_certificate,
+            azure_key_vault_certificate_version: self.azure_key_vault_certificate_version,
+            azure_key_vault_client_id: self.azure_key_vault_client_id,
+            azure_key_vault_client_secret: self.azure_key_vault_client_secret,
+            azure_key_vault_tenant_id: self.azure_key_vault_tenant_id,
+            azure_key_vault_accesstoken: self.azure_key_vault_accesstoken,
+            azure_key_vault_managed_identity: self.azure_key_vault_managed_identity,
+            azure_key_vault_credential_type: self.azure_key_vault_credential_type,
+            azure_authority: self.azure_authority,
+            artifact_signing_metadata: self.artifact_signing_metadata,
+            artifact_signing_region: self.artifact_signing_region,
+            artifact_signing_endpoint: self.artifact_signing_endpoint,
+            artifact_signing_account_name: self.artifact_signing_account_name,
+            artifact_signing_profile_name: self.artifact_signing_profile_name,
+            artifact_signing_signature_algorithm: self.artifact_signing_signature_algorithm,
+            artifact_signing_api_version: self.artifact_signing_api_version,
+            artifact_signing_correlation_id: self.artifact_signing_correlation_id,
+            artifact_signing_access_token: self.artifact_signing_access_token,
+            artifact_signing_managed_identity: self.artifact_signing_managed_identity,
+            artifact_signing_managed_identity_resource_id: self.artifact_signing_managed_identity_resource_id,
+            artifact_signing_credential_type: self.artifact_signing_credential_type,
+            artifact_signing_tenant_id: self.artifact_signing_tenant_id,
+            artifact_signing_client_id: self.artifact_signing_client_id,
+            artifact_signing_client_secret: self.artifact_signing_client_secret,
+            artifact_signing_federated_token_file: self.artifact_signing_federated_token_file,
+            artifact_signing_authority: self.artifact_signing_authority,
+            artifact_signing_endpoint_base_url: self.artifact_signing_endpoint_base_url,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -252,6 +429,8 @@ struct RepositoryPackageArgs {
     msix: PathBuf,
     #[arg(long)]
     destination: Option<PathBuf>,
+    #[command(flatten)]
+    signing: RepositorySigningArgs,
 }
 
 #[derive(Args)]
@@ -261,20 +440,42 @@ struct RepositoryPublishArgs {
     #[arg(long)]
     destination: PathBuf,
     #[arg(long = "msix", value_name = "FILE")]
-    msix: PathBuf,
+    msix: Option<PathBuf>,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    publisher: Option<String>,
+    #[arg(long = "version")]
+    package_version: Option<String>,
     #[arg(long)]
     build: Option<String>,
     #[arg(long = "unsigned-development")]
     unsigned_development: bool,
-    #[arg(long = "psign-tool")]
+    /// Legacy compatibility option; signature verification is in-process.
+    #[arg(long = "psign-tool", hide = true)]
     psign_tool: Option<PathBuf>,
     #[arg(long = "trusted-ca", value_name = "CERTIFICATE")]
     trusted_ca: Vec<PathBuf>,
+    #[command(flatten)]
+    signing: RepositorySigningArgs,
+}
+
+#[derive(Args)]
+struct RepositorySignArgs {
+    /// Path to the MSIX package to sign.
+    #[arg(value_name = "FILE", conflicts_with = "msix")]
+    file: Option<PathBuf>,
+    /// Path to the MSIX package to sign.
+    #[arg(long = "msix", value_name = "FILE", conflicts_with = "file")]
+    msix: Option<PathBuf>,
+    #[command(flatten)]
+    signing: RepositorySigningArgs,
 }
 
 #[derive(Args)]
 struct RepositoryDoctorArgs {
-    #[arg(long = "psign-tool")]
+    /// Legacy compatibility option; signature verification is in-process.
+    #[arg(long = "psign-tool", hide = true)]
     psign_tool: Option<PathBuf>,
 }
 
@@ -441,12 +642,29 @@ struct SourceAddArgs {
     /// Source type; WinGet treats an omitted type as `Microsoft.PreIndexed.Package`.
     #[arg(short = 't', long = "type", default_value = "Microsoft.PreIndexed.Package")]
     kind: String,
-    /// Expected publisher distinguished name for a Pinget Homebrew source.
+    /// Expected MSIX publisher distinguished name for a static MSIX source.
     #[arg(long)]
     publisher: Option<String>,
-    /// Explicit TLS and MSIX signing trust anchor for a Pinget Homebrew source; repeat as needed.
-    #[arg(long = "trusted-ca", requires = "publisher")]
+    /// Explicit TLS and MSIX signing root CA certificate file; repeat as needed.
+    #[arg(long = "trusted-ca", value_name = "CERTIFICATE")]
     trusted_ca: Vec<PathBuf>,
+    /// Pin MSIX code-signing certificate by SHA-256 (64 hex) or SHA-1 (40 hex) thumbprint; repeat as needed.
+    #[arg(
+        long = "cert-thumbprint",
+        visible_alias = "pin-cert-thumbprint",
+        value_name = "THUMBPRINT"
+    )]
+    cert_thumbprint: Vec<String>,
+    /// Pin MSIX code-signing by Azure Artifact Signing publisher ID (dotted-decimal or full EKU OID); repeat as needed.
+    #[arg(
+        long = "artifact-signing-publisher-id",
+        visible_alias = "pin-publisher-id",
+        value_name = "PUBLISHER_ID"
+    )]
+    artifact_signing_publisher_id: Vec<String>,
+    /// Download and trust-verify the source MSIX immediately and automatically pin its code-signing identity.
+    #[arg(long = "auto-pin", visible_alias = "pin-signing")]
+    auto_pin: bool,
     #[arg(long = "trust-level")]
     trust_level: Option<String>,
     #[arg(long)]
@@ -459,6 +677,32 @@ struct SourceEditArgs {
     name: String,
     #[arg(short = 'e', long = "explicit")]
     explicit: Option<bool>,
+    /// Expected MSIX publisher distinguished name for a static MSIX source.
+    #[arg(long)]
+    publisher: Option<String>,
+    /// Explicit TLS and MSIX signing root CA certificate file; repeat as needed.
+    #[arg(long = "trusted-ca", value_name = "CERTIFICATE")]
+    trusted_ca: Vec<PathBuf>,
+    /// Pin MSIX code-signing certificate by SHA-256 (64 hex) or SHA-1 (40 hex) thumbprint; repeat as needed.
+    #[arg(
+        long = "cert-thumbprint",
+        visible_alias = "pin-cert-thumbprint",
+        value_name = "THUMBPRINT"
+    )]
+    cert_thumbprint: Vec<String>,
+    /// Pin MSIX code-signing by Azure Artifact Signing publisher ID (dotted-decimal or full EKU OID); repeat as needed.
+    #[arg(
+        long = "artifact-signing-publisher-id",
+        visible_alias = "pin-publisher-id",
+        value_name = "PUBLISHER_ID"
+    )]
+    artifact_signing_publisher_id: Vec<String>,
+    /// Download and trust-verify the live source MSIX and automatically pin its code-signing identity.
+    #[arg(long = "auto-pin", visible_alias = "pin-signing")]
+    auto_pin: bool,
+    /// Clear code-signing certificate thumbprint and Azure Artifact Signing publisher ID pins on this source.
+    #[arg(long = "clear-signing-pins")]
+    clear_signing_pins: bool,
 }
 
 #[derive(Args, Clone)]
@@ -763,7 +1007,8 @@ fn resolve_output_format(cli: &Cli) -> Result<OutputFormat> {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let args = response_file::expand_repository_args(std::env::args_os().collect())?;
+    let cli = Cli::parse_from(args);
     apply_common_args(cli.common);
     let output = resolve_output_format(&cli)?;
 
@@ -973,35 +1218,50 @@ fn run() -> Result<()> {
                     let name = resolve_source_add_value(args.name.as_deref(), args.name_option.as_deref(), "name")?;
                     let arg = resolve_source_add_value(args.arg.as_deref(), args.arg_option.as_deref(), "argument")?;
                     let kind = parse_source_kind(&args.kind)?;
-                    if kind == SourceKind::HomebrewPreIndexed {
-                        let publisher = args
-                            .publisher
-                            .as_deref()
-                            .ok_or_else(|| anyhow!("--publisher is required for Pinget Homebrew sources"))?;
-                        if args.trust_level.is_some() || args.explicit {
-                            bail!("--trust-level and --explicit are not supported for Pinget Homebrew sources");
-                        }
-                        repository.add_homebrew_source(&name, &arg, publisher, &args.trusted_ca)?;
-                    } else {
-                        if args.publisher.is_some() || !args.trusted_ca.is_empty() {
-                            bail!("--publisher and --trusted-ca are only valid for Pinget Homebrew sources");
-                        }
-                        repository.add_source_with_metadata(
-                            &name,
-                            &arg,
-                            kind,
-                            args.trust_level.as_deref(),
-                            args.explicit,
-                            0,
-                        )?;
+                    let signing_pins = SourceSigningPinOptions {
+                        cert_thumbprints: args.cert_thumbprint,
+                        artifact_signing_publisher_ids: args.artifact_signing_publisher_id,
+                        publisher: args.publisher,
+                        trusted_ca: args.trusted_ca,
+                        auto_pin: args.auto_pin,
+                    };
+                    let pinned = repository.add_source_with_signing_pins(
+                        &name,
+                        &arg,
+                        kind,
+                        args.trust_level.as_deref(),
+                        args.explicit,
+                        0,
+                        signing_pins.has_any().then_some(&signing_pins),
+                    )?;
+                    if let Some(pin) = pinned {
+                        print_auto_pin_result(&pin);
                     }
                     println!("Done");
                 }
                 SourceCommands::Edit(args) => {
-                    let explicit = args
-                        .explicit
-                        .ok_or_else(|| anyhow!("source edit requires --explicit true|false"))?;
-                    repository.edit_source(&args.name, Some(explicit), None)?;
+                    let signing_pins = SourceSigningPinOptions {
+                        cert_thumbprints: args.cert_thumbprint,
+                        artifact_signing_publisher_ids: args.artifact_signing_publisher_id,
+                        publisher: args.publisher,
+                        trusted_ca: args.trusted_ca,
+                        auto_pin: args.auto_pin,
+                    };
+                    if args.explicit.is_none() && !signing_pins.has_any() && !args.clear_signing_pins {
+                        bail!(
+                            "source edit requires --explicit true|false or a code-signing option (--cert-thumbprint, --artifact-signing-publisher-id, --publisher, --trusted-ca, --auto-pin, or --clear-signing-pins)"
+                        );
+                    }
+                    let pinned = repository.edit_source_with_signing_pins(
+                        &args.name,
+                        args.explicit,
+                        None,
+                        signing_pins.has_any().then_some(&signing_pins),
+                        args.clear_signing_pins,
+                    )?;
+                    if let Some(pin) = pinned {
+                        print_auto_pin_result(&pin);
+                    }
                     println!("Done");
                 }
                 SourceCommands::Remove { name } => {
@@ -1303,7 +1563,7 @@ fn run() -> Result<()> {
                 args.accept_package_agreements,
             )?;
         }
-        Commands::Repository { command } => run_repository_command(command, output)?,
+        Commands::Repository { command } => run_repository_command(*command, output)?,
     }
 
     Ok(())
@@ -1415,6 +1675,8 @@ fn run_repository_command(command: RepositoryCommands, output: OutputFormat) -> 
             }
         }
         RepositoryCommands::Package(args) => {
+            let signing = args.signing.into_optional_signing();
+            let signed = signing.is_some();
             let result = pinget_publisher::package(&PublisherPackageOptions {
                 state: args.state,
                 build_id: args.build,
@@ -1423,10 +1685,12 @@ fn run_repository_command(command: RepositoryCommands, output: OutputFormat) -> 
                 publisher: args.publisher,
                 version: args.package_version,
                 destination: args.destination,
+                signing,
             })?;
             if output.is_text() {
                 println!(
-                    "Packaged unsigned source MSIX for build {} at {}.",
+                    "Packaged {} source MSIX for build {} at {}.",
+                    if signed { "and signed" } else { "unsigned" },
                     result.build_id,
                     result.msix_path.display()
                 );
@@ -1440,9 +1704,13 @@ fn run_repository_command(command: RepositoryCommands, output: OutputFormat) -> 
                 build_id: args.build,
                 destination: args.destination,
                 msix: args.msix,
+                name: args.name,
+                publisher: args.publisher,
+                version: args.package_version,
                 unsigned_development: args.unsigned_development,
                 psign_tool: args.psign_tool,
                 trusted_ca: args.trusted_ca,
+                signing: args.signing.into_optional_signing(),
             })?;
             if output.is_text() {
                 println!(
@@ -1459,16 +1727,32 @@ fn run_repository_command(command: RepositoryCommands, output: OutputFormat) -> 
                 print_serialized(&result, output)?;
             }
         }
+        RepositoryCommands::Sign(args) => {
+            let target = args
+                .file
+                .or(args.msix)
+                .ok_or_else(|| anyhow!("Provide a positional file path or --msix to sign."))?;
+            let result = pinget_publisher::sign_msix(&target, &args.signing.into_signing())?;
+            if output.is_text() {
+                println!(
+                    "Signed {} ({}{}) using {}.",
+                    result.msix_path.display(),
+                    result.digest_algorithm,
+                    if result.timestamped { ", timestamped" } else { "" },
+                    result.signing_backend
+                );
+            } else {
+                print_serialized(&result, output)?;
+            }
+        }
         RepositoryCommands::Doctor(args) => {
             let result = pinget_publisher::doctor_with_tools(args.psign_tool.as_deref());
             if output.is_text() {
                 println!(
-                    "Native MSZIP: {}; psign-tool: {}; signed publishing available: {}.",
+                    "Native MSZIP: {}; signature verification: {} (in-process); code signing: {} (in-process); signed publishing available: {}.",
                     result.native_mszip_available,
-                    result
-                        .psign_tool_path
-                        .as_deref()
-                        .map_or_else(|| "not found".to_owned(), |path| path.display().to_string()),
+                    result.signature_verification_backend,
+                    result.code_signing_backend,
                     result.signed_publish
                 );
                 if !result.native_mszip_available {
@@ -1619,6 +1903,17 @@ impl From<PinQueryArgs> for PackageQuery {
             exact: value.exact,
             count: Some(200),
             ..PackageQuery::default()
+        }
+    }
+}
+
+fn print_auto_pin_result(pin: &SourceAutoPinResult) {
+    match pin.pin_kind {
+        SourceSigningPinKind::ArtifactSigningPublisherId => {
+            println!("Pinned Azure Artifact Signing publisher ID: {}", pin.pin_value);
+        }
+        SourceSigningPinKind::CertificateSha256 => {
+            println!("Pinned certificate thumbprint (SHA-256): {}", pin.pin_value);
         }
     }
 }
@@ -2408,20 +2703,56 @@ fn print_source_export(repository: &Repository) -> Result<()> {
                 "Explicit": s.explicit,
                 "Priority": s.priority
             });
-            if s.kind == SourceKind::HomebrewPreIndexed
-                && let Some(object) = item.as_object_mut()
-            {
-                object.insert(
-                    "Publisher".to_owned(),
-                    s.publisher
-                        .clone()
-                        .map(serde_json::Value::String)
-                        .unwrap_or(serde_json::Value::Null),
-                );
-                object.insert(
-                    "TrustedCa".to_owned(),
-                    serde_json::Value::Array(s.trusted_ca.iter().cloned().map(serde_json::Value::String).collect()),
-                );
+            if let Some(object) = item.as_object_mut() {
+                if s.kind == SourceKind::HomebrewPreIndexed {
+                    object.insert(
+                        "Publisher".to_owned(),
+                        s.publisher
+                            .clone()
+                            .map(serde_json::Value::String)
+                            .unwrap_or(serde_json::Value::Null),
+                    );
+                    object.insert(
+                        "TrustedCa".to_owned(),
+                        serde_json::Value::Array(s.trusted_ca.iter().cloned().map(serde_json::Value::String).collect()),
+                    );
+                } else {
+                    if let Some(publisher) = &s.publisher {
+                        object.insert("Publisher".to_owned(), serde_json::Value::String(publisher.clone()));
+                    }
+                    if !s.trusted_ca.is_empty() {
+                        object.insert(
+                            "TrustedCa".to_owned(),
+                            serde_json::Value::Array(
+                                s.trusted_ca.iter().cloned().map(serde_json::Value::String).collect(),
+                            ),
+                        );
+                    }
+                }
+                if !s.cert_thumbprints.is_empty() {
+                    object.insert(
+                        "CertThumbprints".to_owned(),
+                        serde_json::Value::Array(
+                            s.cert_thumbprints
+                                .iter()
+                                .cloned()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        ),
+                    );
+                }
+                if !s.artifact_signing_publisher_ids.is_empty() {
+                    object.insert(
+                        "ArtifactSigningPublisherIds".to_owned(),
+                        serde_json::Value::Array(
+                            s.artifact_signing_publisher_ids
+                                .iter()
+                                .cloned()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        ),
+                    );
+                }
             }
             item
         })
@@ -3785,6 +4116,8 @@ mod tests {
             last_modified: None,
             publisher: None,
             trusted_ca: Vec::new(),
+            cert_thumbprints: Vec::new(),
+            artifact_signing_publisher_ids: Vec::new(),
         }
     }
 
@@ -4599,24 +4932,134 @@ mod tests {
         ])
         .expect("repository publish --msix should parse");
 
-        for removed in ["--pfx", "--password-env", "--timestamp-url", "--name"] {
-            assert!(
-                Cli::try_parse_from([
-                    "pinget",
-                    "repository",
-                    "publish",
-                    "--state",
-                    "state-dir",
-                    "--destination",
-                    "public-dir",
-                    "--msix",
-                    "staged/source2.msix",
-                    removed,
-                    "value",
-                ])
-                .is_err(),
-                "removed flag {removed} must be rejected on repository publish"
-            );
-        }
+        assert!(
+            Cli::try_parse_from([
+                "pinget",
+                "repository",
+                "publish",
+                "--state",
+                "state-dir",
+                "--destination",
+                "public-dir",
+                "--msix",
+                "staged/source2.msix",
+                "--password-env",
+                "SIGN_PW",
+            ])
+            .is_err(),
+            "non-psign-tool flag --password-env must be rejected on repository publish"
+        );
+
+        Cli::try_parse_from([
+            "pinget",
+            "repository",
+            "publish",
+            "--state",
+            "state-dir",
+            "--destination",
+            "public-dir",
+            "--name",
+            "Pinget.Test",
+            "--publisher",
+            "CN=Pinget Test",
+            "--version",
+            "1.0.0.0",
+            "--f",
+            "codesign.pfx",
+            "--p",
+            "secret",
+            "--fd",
+            "sha256",
+            "--tr",
+            "http://timestamp.example.com",
+            "--td",
+            "sha256",
+            "--ac",
+            "intermediate.cer",
+            "--trusted-ca",
+            "root-ca.cer",
+        ])
+        .expect("single-step signed repository publish with psign-tool aliases should parse");
+
+        Cli::try_parse_from([
+            "pinget",
+            "repository",
+            "sign",
+            "--f",
+            "codesign.pfx",
+            "--p",
+            "secret",
+            "staged/source2.msix",
+        ])
+        .expect("repository sign with positional file and psign-tool aliases should parse");
+
+        Cli::try_parse_from([
+            "pinget",
+            "repository",
+            "sign",
+            "--sha1",
+            "0123456789abcdef",
+            "--msix",
+            "staged/source2.msix",
+        ])
+        .expect("repository sign with --msix should parse");
+
+        assert!(
+            Cli::try_parse_from(["pinget", "repository", "sign", "--msix", "a.msix", "b.msix",]).is_err(),
+            "repository sign must reject both positional file and --msix"
+        );
+    }
+
+    #[test]
+    fn source_add_and_edit_parse_code_signing_pin_options() {
+        Cli::try_parse_from([
+            "pinget",
+            "source",
+            "add",
+            "corp",
+            "https://packages.example.com/winget",
+            "--cert-thumbprint",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--trusted-ca",
+            "root-ca.cer",
+        ])
+        .expect("source add with --cert-thumbprint and --trusted-ca should parse");
+
+        Cli::try_parse_from([
+            "pinget",
+            "source",
+            "add",
+            "--name",
+            "corp-acs",
+            "--arg",
+            "https://packages.example.com/acs",
+            "--artifact-signing-publisher-id",
+            "285218949.549339218.252840042.443064405",
+        ])
+        .expect("source add with --artifact-signing-publisher-id should parse");
+
+        Cli::try_parse_from([
+            "pinget",
+            "source",
+            "add",
+            "corp-auto",
+            "https://packages.example.com/auto",
+            "--auto-pin",
+        ])
+        .expect("source add with --auto-pin should parse");
+
+        Cli::try_parse_from([
+            "pinget",
+            "source",
+            "edit",
+            "--name",
+            "corp",
+            "--pin-publisher-id",
+            "1.2.3.4",
+        ])
+        .expect("source edit with --pin-publisher-id alias should parse");
+
+        Cli::try_parse_from(["pinget", "source", "edit", "--name", "corp", "--clear-signing-pins"])
+            .expect("source edit with --clear-signing-pins should parse");
     }
 }

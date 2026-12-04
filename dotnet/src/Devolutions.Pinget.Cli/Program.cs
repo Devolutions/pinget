@@ -434,22 +434,66 @@ var saNameOpt = new Option<string?>("--name", "Source name"); saNameOpt.AddAlias
 var saArgOpt = new Option<string?>("--arg", "Source URL"); saArgOpt.AddAlias("-a");
 var saTypeOpt = new Option<string?>("--type", "Source type"); saTypeOpt.AddAlias("-t");
 var saTrustLevelOpt = new Option<string?>("--trust-level", "Source trust level");
-var saPublisherOpt = new Option<string?>("--publisher", "Expected MSIX publisher for a Pinget Homebrew source");
-var saTrustedCaOpt = new Option<string[]>("--trusted-ca", "Explicit Homebrew source TLS and MSIX signing trust anchor (repeatable)")
+var saPublisherOpt = new Option<string?>("--publisher", "Expected MSIX publisher distinguished name for a pre-indexed source");
+var saTrustedCaOpt = new Option<string[]>("--trusted-ca", "Explicit TLS and MSIX signing trust anchor certificate (repeatable)")
 {
     ArgumentHelpName = "certificate",
     AllowMultipleArgumentsPerToken = false,
 };
+var saCertThumbprintOpt = new Option<string[]>("--cert-thumbprint", "Pin MSIX signer certificate thumbprint (SHA-256 or SHA-1 hex; repeatable)")
+{
+    ArgumentHelpName = "thumbprint",
+    AllowMultipleArgumentsPerToken = false,
+};
+saCertThumbprintOpt.AddAlias("--pin-cert-thumbprint");
+var saArtifactSigningPublisherIdOpt = new Option<string[]>("--artifact-signing-publisher-id", "Pin Azure Artifact Signing publisher ID (repeatable)")
+{
+    ArgumentHelpName = "publisher-id",
+    AllowMultipleArgumentsPerToken = false,
+};
+saArtifactSigningPublisherIdOpt.AddAlias("--pin-publisher-id");
+var saAutoPinOpt = new Option<bool>("--auto-pin", "Download and verify the source MSIX now and automatically pin its signer");
+saAutoPinOpt.AddAlias("--pin-signing");
 var saExplicitOpt = new Option<bool>("--explicit", "Exclude source from discovery unless specified");
 sourceAddCmd.AddArgument(saNameArg); sourceAddCmd.AddArgument(saArgArg);
-foreach (var o in new Option[] { saNameOpt, saArgOpt, saTypeOpt, saTrustLevelOpt, saPublisherOpt, saTrustedCaOpt, saExplicitOpt }) sourceAddCmd.AddOption(o);
+foreach (var o in new Option[]
+{
+    saNameOpt, saArgOpt, saTypeOpt, saTrustLevelOpt, saPublisherOpt, saTrustedCaOpt,
+    saCertThumbprintOpt, saArtifactSigningPublisherIdOpt, saAutoPinOpt, saExplicitOpt,
+})
+    sourceAddCmd.AddOption(o);
 var sourceEditCmd = new Command("edit", "Edit source");
 sourceEditCmd.AddAlias("config");
 sourceEditCmd.AddAlias("set");
 var seNameOpt = new Option<string?>("--name", "Source name"); seNameOpt.AddAlias("-n");
 var seExplicitOpt = new Option<bool?>("--explicit", "Excludes a source from discovery (true or false)"); seExplicitOpt.AddAlias("-e");
-sourceEditCmd.AddOption(seNameOpt);
-sourceEditCmd.AddOption(seExplicitOpt);
+var seCertThumbprintOpt = new Option<string[]>("--cert-thumbprint", "Set pinned MSIX signer certificate thumbprints (SHA-256 or SHA-1 hex; repeatable)")
+{
+    ArgumentHelpName = "thumbprint",
+    AllowMultipleArgumentsPerToken = false,
+};
+seCertThumbprintOpt.AddAlias("--pin-cert-thumbprint");
+var seArtifactSigningPublisherIdOpt = new Option<string[]>("--artifact-signing-publisher-id", "Set pinned Azure Artifact Signing publisher IDs (repeatable)")
+{
+    ArgumentHelpName = "publisher-id",
+    AllowMultipleArgumentsPerToken = false,
+};
+seArtifactSigningPublisherIdOpt.AddAlias("--pin-publisher-id");
+var sePublisherOpt = new Option<string?>("--publisher", "Set expected MSIX publisher distinguished name");
+var seTrustedCaOpt = new Option<string[]>("--trusted-ca", "Set explicit TLS and MSIX signing trust anchor certificates (repeatable)")
+{
+    ArgumentHelpName = "certificate",
+    AllowMultipleArgumentsPerToken = false,
+};
+var seAutoPinOpt = new Option<bool>("--auto-pin", "Download and verify the source MSIX now and replace its signing pins");
+seAutoPinOpt.AddAlias("--pin-signing");
+var seClearSigningPinsOpt = new Option<bool>("--clear-signing-pins", "Clear code signing pins from the source");
+foreach (var o in new Option[]
+{
+    seNameOpt, seExplicitOpt, seCertThumbprintOpt, seArtifactSigningPublisherIdOpt,
+    sePublisherOpt, seTrustedCaOpt, seAutoPinOpt, seClearSigningPinsOpt,
+})
+    sourceEditCmd.AddOption(o);
 var sourceRemoveCmd = new Command("remove", "Remove source");
 var srNameArg = new Argument<string>("name", "Source name");
 sourceRemoveCmd.AddArgument(srNameArg);
@@ -500,8 +544,10 @@ sourceExportCmd.SetHandler(() =>
         TrustLevel: s.TrustLevel,
         Explicit: s.Explicit,
         Priority: s.Priority,
-        Publisher: s.Kind == SourceKind.HomebrewPreIndexed ? s.Publisher : null,
-        TrustedCa: s.Kind == SourceKind.HomebrewPreIndexed ? s.TrustedCa : null)).ToList();
+        Publisher: !string.IsNullOrWhiteSpace(s.Publisher) ? s.Publisher : null,
+        TrustedCa: s.TrustedCa.Count > 0 ? s.TrustedCa : (s.Kind == SourceKind.HomebrewPreIndexed ? s.TrustedCa : null),
+        CertThumbprints: s.CertThumbprints.Count > 0 ? s.CertThumbprints : null,
+        ArtifactSigningPublisherIds: s.ArtifactSigningPublisherIds.Count > 0 ? s.ArtifactSigningPublisherIds : null)).ToList();
     Console.WriteLine(StructuredOutputSerializer.SerializeJson(new SourceExportPayload(sources), CliJsonContext.Default.SourceExportPayload));
 });
 
@@ -519,37 +565,86 @@ sourceAddCmd.SetHandler((ctx) =>
     var trustLevel = ctx.ParseResult.GetValueForOption(saTrustLevelOpt);
     var publisher = ctx.ParseResult.GetValueForOption(saPublisherOpt);
     var trustedCa = ctx.ParseResult.GetValueForOption(saTrustedCaOpt) ?? [];
+    var certThumbprints = ctx.ParseResult.GetValueForOption(saCertThumbprintOpt) ?? [];
+    var artifactSigningPublisherIds = ctx.ParseResult.GetValueForOption(saArtifactSigningPublisherIdOpt) ?? [];
+    var autoPin = ctx.ParseResult.GetValueForOption(saAutoPinOpt);
     var explicitSource = ctx.ParseResult.GetValueForOption(saExplicitOpt);
     using var repo = Repository.Open();
     var kind = ParseSourceKind(type);
     if (kind == SourceKind.HomebrewPreIndexed)
     {
-        if (publisher is null)
-            throw new InvalidOperationException("--publisher is required for Pinget Homebrew sources.");
+        if (publisher is null && !autoPin)
+            throw new InvalidOperationException("--publisher or --auto-pin is required for Pinget Homebrew sources.");
         if (trustLevel is not null || explicitSource)
             throw new InvalidOperationException("--trust-level and --explicit are not supported for Pinget Homebrew sources.");
-        repo.AddHomebrewSource(name, arg, publisher, trustedCa);
     }
-    else
-    {
-        if (publisher is not null || trustedCa.Length > 0)
-            throw new InvalidOperationException("--publisher and --trusted-ca are only valid for Pinget Homebrew sources.");
-        repo.AddSource(name, arg, kind, trustLevel ?? "None", explicitSource);
-    }
+
+    var hasSigningPins = publisher is not null || trustedCa.Length > 0 ||
+        certThumbprints.Length > 0 || artifactSigningPublisherIds.Length > 0 || autoPin;
+    var signingPins = hasSigningPins
+        ? new SourceSigningPinOptions
+        {
+            Publisher = publisher,
+            TrustedCa = trustedCa,
+            CertThumbprints = certThumbprints,
+            ArtifactSigningPublisherIds = artifactSigningPublisherIds,
+            AutoPin = autoPin,
+        }
+        : null;
+
+    var autoPinResult = repo.AddSource(name, arg, kind, trustLevel ?? "None", explicitSource, priority: 0, signingPins);
+    if (autoPinResult is not null)
+        Console.WriteLine(FormatAutoPinMessage(autoPinResult));
     Console.WriteLine("Done");
 });
 
-sourceEditCmd.SetHandler((name, explicitSource) =>
+sourceEditCmd.SetHandler((ctx) =>
 {
+    var name = ctx.ParseResult.GetValueForOption(seNameOpt);
+    var explicitSource = ctx.ParseResult.GetValueForOption(seExplicitOpt);
+    var certThumbprints = ctx.ParseResult.GetValueForOption(seCertThumbprintOpt) ?? [];
+    var artifactSigningPublisherIds = ctx.ParseResult.GetValueForOption(seArtifactSigningPublisherIdOpt) ?? [];
+    var publisher = ctx.ParseResult.GetValueForOption(sePublisherOpt);
+    var trustedCa = ctx.ParseResult.GetValueForOption(seTrustedCaOpt) ?? [];
+    var autoPin = ctx.ParseResult.GetValueForOption(seAutoPinOpt);
+    var clearSigningPins = ctx.ParseResult.GetValueForOption(seClearSigningPinsOpt);
+
     if (string.IsNullOrWhiteSpace(name))
         throw new InvalidOperationException("source edit requires --name.");
-    if (!explicitSource.HasValue)
-        throw new InvalidOperationException("source edit requires --explicit true|false.");
+
+    var hasSigningPins = publisher is not null || trustedCa.Length > 0 ||
+        certThumbprints.Length > 0 || artifactSigningPublisherIds.Length > 0 || autoPin;
+    if (!explicitSource.HasValue && !hasSigningPins && !clearSigningPins)
+        throw new InvalidOperationException("source edit requires --explicit or a signing pin option.");
+
+    var signingPins = hasSigningPins
+        ? new SourceSigningPinOptions
+        {
+            Publisher = publisher,
+            TrustedCa = trustedCa,
+            CertThumbprints = certThumbprints,
+            ArtifactSigningPublisherIds = artifactSigningPublisherIds,
+            AutoPin = autoPin,
+        }
+        : null;
 
     using var repo = Repository.Open();
-    repo.EditSource(name, explicitSource: explicitSource.Value);
+    var autoPinResult = repo.EditSource(
+        name,
+        explicitSource: explicitSource,
+        signingPins: signingPins,
+        clearSigningPins: clearSigningPins);
+    if (autoPinResult is not null)
+        Console.WriteLine(FormatAutoPinMessage(autoPinResult));
     Console.WriteLine("Done");
-}, seNameOpt, seExplicitOpt);
+});
+
+static string FormatAutoPinMessage(SourceAutoPinResult result) => result.PinKind switch
+{
+    SourceSigningPinKind.ArtifactSigningPublisherId => $"Pinned Azure Artifact Signing publisher ID: {result.PinValue}",
+    SourceSigningPinKind.CertificateSha256 => $"Pinned certificate thumbprint (SHA-256): {result.PinValue}",
+    _ => $"Pinned signer: {result.PinValue}",
+};
 
 sourceRemoveCmd.SetHandler((name) =>
 {
@@ -1325,11 +1420,30 @@ rootCommand.SetHandler((ctx) =>
 // A bare RootCommand.Parse(...).Invoke() has no middleware: parse errors (unknown arguments, failed
 // validators, missing required options) were ignored and the handler ran anyway, and --help did nothing.
 // Report them with exit code 1 and serve help, like WinGet and the Rust CLI. -h stays --silent's alias.
+// Disable System.CommandLine's built-in @response-file replacer so ResponseFileExpander owns @file.rsp
+// expansion (for `repository` commands only) and @@ escapes / non-repository @ tokens stay literal.
+string[] effectiveArgs;
+try
+{
+    effectiveArgs = ResponseFileExpander.ExpandIfRepositoryCommand(args);
+}
+catch (Exception ex) when (ex is Pinget.Publisher.PublisherException or IOException or UnauthorizedAccessException)
+{
+    Console.Error.WriteLine($"error: {ex.Message}");
+    return 1;
+}
+
 var parser = new CommandLineBuilder(rootCommand)
     .UseHelp("--help", "-?", "/?")
     .UseParseErrorReporting()
+    .UseTokenReplacer((string _, out IReadOnlyList<string>? replacement, out string? error) =>
+    {
+        replacement = null;
+        error = null;
+        return false;
+    })
     .Build();
-var parseResult = parser.Parse(args);
+var parseResult = parser.Parse(effectiveArgs);
 commonOptions.Apply(parseResult);
 return parseResult.Invoke();
 
