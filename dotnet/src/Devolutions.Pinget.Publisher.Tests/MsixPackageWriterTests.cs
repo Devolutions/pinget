@@ -154,82 +154,66 @@ public sealed class MsixPackageWriterTests
     }
 
     [Fact]
-    public void ResponseFile_QuotesEveryArgumentOnItsOwnLine()
+    public void Doctor_ReportsBundledVerificationAndIgnoresMissingCompatibilityTool()
     {
-        Assert.Equal(
-            "\"--password=p@ss \"\"word\"\" %PATH%\"\n\"C:\\a b\\c.msix\"\n\"\"\n",
-            PsignTool.ResponseFile(["--password=p@ss \"word\" %PATH%", "C:\\a b\\c.msix", ""]));
+        var result = PublisherPackaging.Doctor("nonexistent-psign-tool");
+        Assert.True(result.SignedPublishAvailable);
+        Assert.Null(result.PsignToolPath);
+        Assert.Equal("Devolutions.Psign.Core 0.10.0", result.SignatureVerificationBackend);
     }
 
     [Fact]
-    public void Find_MissingExplicitTool_IsNotFound()
+    public void Verify_ValidSignatureUsesExplicitRootAndRejectsUntrustedRoot()
     {
-        Assert.Null(PsignTool.Find(Path.Combine(Path.GetTempPath(), $"missing-psign-tool-{Guid.NewGuid():N}.exe")));
-        var error = Assert.Throws<PublisherException>(() =>
-            PsignTool.Require(Path.Combine(Path.GetTempPath(), $"missing-psign-tool-{Guid.NewGuid():N}.exe")));
-        Assert.Contains("psign-tool does not exist at", error.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void SetCommand_RunsBatchShimsThroughCmdWithPairedQuotes()
-    {
-        if (!OperatingSystem.IsWindows())
-            return;
-        var startInfo = new System.Diagnostics.ProcessStartInfo();
-        PsignTool.SetCommand(startInfo, @"C:\Tools & More\psign-tool.cmd", @"@C:\Temp (x)\arguments.rsp");
-        Assert.Equal(Path.Combine(Environment.SystemDirectory, "cmd.exe"), startInfo.FileName);
-        Assert.Equal(@"/d /v:off /s /c """"C:\Tools & More\psign-tool.cmd"" ""@C:\Temp (x)\arguments.rsp""""", startInfo.Arguments);
-        Assert.Throws<PublisherException>(() =>
-            PsignTool.SetCommand(new System.Diagnostics.ProcessStartInfo(), @"C:\Tools\psign-tool.cmd", @"@C:\%TMP%\arguments.rsp"));
-
-        var exe = new System.Diagnostics.ProcessStartInfo();
-        PsignTool.SetCommand(exe, @"C:\Tools\psign-tool.exe", @"@C:\%TMP%\arguments.rsp");
-        Assert.Equal(@"C:\Tools\psign-tool.exe", exe.FileName);
-        Assert.Equal([@"@C:\%TMP%\arguments.rsp"], exe.ArgumentList);
-    }
-
-    [Fact]
-    public void Verify_UsesResponseFileAndReportsToolFailure()
-    {
-        var lineBreakError = Assert.Throws<PublisherException>(() =>
-            PsignTool.Verify("unused-tool", "line\nbreak.msix", "CN=Pinget Signer", [], SignaturePolicy.Superseded));
-        Assert.Contains("line break", lineBreakError.Message, StringComparison.Ordinal);
-
-        if (!OperatingSystem.IsWindows())
-            return;
+        var package = SignatureFixture("signed.msix");
+        PsignTool.Verify(package, "CN=Pinget Signer", [SignatureFixture("root.cer")], SignaturePolicy.NewlySigned);
         using var temp = new TempDirectory();
-        var captured = Path.Combine(temp.Path, "captured.rsp");
-        var commandLine = Path.Combine(temp.Path, "command-line.txt");
-        // A space and cmd.exe metacharacters in the shim path must survive the cmd.exe re-parse.
-        var toolDirectory = Directory.CreateDirectory(Path.Combine(temp.Path, "fake psign & (tool)")).FullName;
-        var tool = Path.Combine(toolDirectory, "fake-psign-tool.cmd");
-        File.WriteAllText(
-            tool,
-            string.Join(
-                "\r\n",
-                [
-                    "@echo off",
-                    "setlocal DisableDelayedExpansion",
-                    $"echo %*> \"{commandLine}\"",
-                    "set \"RSP=%~1\"",
-                    $"copy /y \"%RSP:~1%\" \"{captured}\" >nul",
-                    "echo digest verification failed for corrupt blockmap 1>&2",
-                    "exit /b 7",
-                ]) + "\r\n",
-            new UTF8Encoding(false));
-        var package = Path.Combine(temp.Path, "source2.msix");
-
+        var otherRoot = Path.Combine(temp.Path, "unrelated.cer");
+        File.WriteAllBytes(otherRoot, CreateCertificate("CN=Unrelated", true, DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1)));
         var error = Assert.Throws<PublisherException>(() =>
-            PsignTool.Verify(tool, package, "CN=Pinget Signer", [], SignaturePolicy.Published));
-
-        Assert.Equal(
-            "MSIX digest verification with psign-tool failed (exit code 7): digest verification failed for corrupt blockmap",
-            error.Message);
-        Assert.StartsWith("@", File.ReadAllText(commandLine).Trim().Trim('"'), StringComparison.Ordinal);
-        Assert.Equal(
-            PsignTool.ResponseFile(["portable", "verify-msix", package]),
-            File.ReadAllText(captured));
+            PsignTool.Verify(package, "CN=Pinget Signer", [otherRoot], SignaturePolicy.Published));
+        Assert.Contains("signature verification failed", error.Message, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Verify_WindowsDefaultUsesMachineAuthenticodePolicyNotPortableRoots()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var error = Assert.Throws<PublisherException>(() =>
+            PsignTool.Verify(SignatureFixture("signed.msix"), "CN=Pinget Signer", [], SignaturePolicy.Published));
+        Assert.Contains("Windows Authenticode /pa trust verification failed", error.Message, StringComparison.Ordinal);
+        Assert.Contains("--trusted-ca", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Verify_RejectsTamperedPackageAndForgedCmsSignature()
+    {
+        using var temp = new TempDirectory();
+        var package = Path.Combine(temp.Path, "tampered.msix");
+        File.Copy(SignatureFixture("signed.msix"), package);
+        using (var archive = ZipFile.Open(package, ZipArchiveMode.Update))
+        {
+            archive.GetEntry("Public/index.db")!.Delete();
+            using var stream = archive.CreateEntry("Public/index.db").Open();
+            stream.Write("tampered"u8);
+        }
+        Assert.Throws<PublisherException>(() =>
+            PsignTool.Verify(package, "CN=Pinget Signer", [], SignaturePolicy.Superseded));
+
+        var bytes = File.ReadAllBytes(SignatureFixture("signed.msix"));
+        var cms = Devolutions.Psign.Core.Cms.CmsSignedData.Parse(
+            Devolutions.Psign.Core.Msix.MsixDigest.MsixSignaturePkcs7Der(bytes));
+        cms.SignerInfos[0].Signature[0] ^= 1;
+        var p7x = "PKCX"u8.ToArray().Concat(cms.Encode()).ToArray();
+        File.WriteAllBytes(package, Devolutions.Psign.Core.Msix.AppxPackage.ReplaceMsixSignaturePart(bytes, p7x));
+        var forged = Assert.Throws<PublisherException>(() =>
+            PsignTool.Verify(package, "CN=Pinget Signer", [], SignaturePolicy.Superseded));
+        Assert.Contains("cryptographic signature verification failed", forged.Message, StringComparison.Ordinal);
+    }
+
+    internal static string SignatureFixture(string name) =>
+        Path.Combine(AppContext.BaseDirectory, "Fixtures", "Signatures", name);
 
     [Fact]
     public void CheckSigningCertificate_RequiresMatchingSubjectCodeSigningAndValidity()

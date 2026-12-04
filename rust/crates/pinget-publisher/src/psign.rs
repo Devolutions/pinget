@@ -1,70 +1,23 @@
-//! Verifies MSIX packages with the cross-platform `psign-tool` from
-//! <https://github.com/Devolutions/psign>.
-//!
-//! Every invocation passes its arguments through a response file in a private
-//! temporary directory so `.cmd` tool shims never re-parse arguments.
+//! Verifies MSIX packages in-process with the psign libraries.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use psign_core::trust_verify_msix::{
+    msix_options_with_auto_authroot, trust_verify_msix_current_or_timestamp, verify_msix_signature_without_trust,
+};
+use psign_core::trust_verify_pe::TrustVerifyPeOptions;
 use x509_cert::Certificate;
 use x509_cert::der::asn1::ObjectIdentifier;
 use x509_cert::der::{Decode, Tag, Tagged};
 use x509_cert::ext::pkix::ExtendedKeyUsage;
-use zip::ZipArchive;
 
 use crate::{PublisherError, Result};
 
 const EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
 const CODE_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.3");
-
-/// Locates `psign-tool` from an explicit path, `PATH`, or the .NET global tool directory.
-pub(crate) fn find_psign_tool(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        // `Command` searches PATH (not the current directory) for a bare file name, so run the
-        // file that was actually checked.
-        return path
-            .is_file()
-            .then(|| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
-    }
-    let names: &[&str] = if cfg!(windows) {
-        &["psign-tool.exe", "psign-tool.cmd"]
-    } else {
-        &["psign-tool"]
-    };
-    let mut directories: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|value| std::env::split_paths(&value).collect())
-        .unwrap_or_default();
-    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-        directories.push(PathBuf::from(home).join(".dotnet").join("tools"));
-    }
-    directories
-        .iter()
-        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
-        .find(|path| path.is_file())
-}
-
-/// Resolves `psign-tool` or explains how to install it.
-pub(crate) fn require_psign_tool(explicit: Option<&Path>) -> Result<PathBuf> {
-    if let Some(path) = explicit.filter(|path| !path.is_file()) {
-        return Err(PublisherError::Tool(format!(
-            "psign-tool does not exist at {}",
-            path.display()
-        )));
-    }
-    find_psign_tool(explicit).ok_or_else(|| {
-        PublisherError::Tool(
-            "psign-tool was not found; install it with `dotnet tool install -g Devolutions.Psign.Tool` or pass --psign-tool"
-                .to_owned(),
-        )
-    })
-}
 
 /// How much of a signature [`verify`] checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,90 +36,54 @@ pub(crate) enum SignaturePolicy {
 /// [`SignaturePolicy::Superseded`]) its certificate chain.
 ///
 /// Without `trusted_ca`, Windows uses the operating-system trust store (`signtool verify /pa`
-/// semantics) and other platforms use psign's Microsoft AuthRoot anchors.
-pub(crate) fn verify(
-    tool: &Path,
-    package: &Path,
-    publisher: &str,
-    trusted_ca: &[PathBuf],
-    policy: SignaturePolicy,
-) -> Result<()> {
-    let package_argument = path_argument(package)?;
-    run(
-        tool,
-        "MSIX digest verification",
-        &[
-            "portable".to_owned(),
-            "verify-msix".to_owned(),
-            package_argument.clone(),
-        ],
-    )?;
-    verify_signer(tool, package, publisher, policy == SignaturePolicy::NewlySigned)?;
+/// semantics) and other platforms use operating-system CA roots with psign's portable chain policy.
+pub(crate) fn verify(package: &Path, publisher: &str, trusted_ca: &[PathBuf], policy: SignaturePolicy) -> Result<()> {
+    let mut file = File::options();
+    file.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Keep the path bound to these bytes while WinVerifyTrust reopens it.
+        file.share_mode(1);
+    }
+    let mut file = file.open(package)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let certificate = verify_msix_signature_without_trust(&bytes, "msix")
+        .map_err(|error| PublisherError::Invalid(format!("MSIX signature verification failed: {error:#}")))?;
+    check_signing_certificate(&certificate, publisher, policy == SignaturePolicy::NewlySigned)?;
     if policy == SignaturePolicy::Superseded {
         return Ok(());
     }
-    let untrusted = |error: PublisherError| match error {
-        PublisherError::Tool(message) if trusted_ca.is_empty() => PublisherError::Tool(format!(
-            "{message}
-Pass --trusted-ca with the signing root certificate when it is not trusted by default."
-        )),
-        other => other,
-    };
-    if trusted_ca.is_empty() && cfg!(windows) {
-        run(
-            tool,
-            "MSIX signature trust verification",
-            &[
-                "--mode".to_owned(),
-                "windows".to_owned(),
-                "verify".to_owned(),
-                "--policy".to_owned(),
-                "pa".to_owned(),
-                package_argument,
-            ],
-        )
-        .map_err(untrusted)?;
-    } else {
-        let mut arguments = vec!["portable".to_owned(), "trust-verify-msix".to_owned(), package_argument];
-        for anchor in trusted_ca {
-            arguments.push("--trusted-ca".to_owned());
-            arguments.push(path_argument(anchor)?);
-        }
-        run(tool, "MSIX signature trust verification", &arguments).map_err(untrusted)?;
+    #[cfg(windows)]
+    if trusted_ca.is_empty() {
+        return psign_core::windows::verify_authenticode_path(package).map_err(|error| trust_error(&error));
     }
-    Ok(())
+    let options = TrustVerifyPeOptions {
+        trusted_ca_files: trusted_ca.to_vec(),
+        ..Default::default()
+    };
+    let (options, _) = msix_options_with_auto_authroot(&options).map_err(|error| trust_error(&error))?;
+    trust_verify_msix_current_or_timestamp(&bytes, "msix", &options)
+        .map(|_| ())
+        .map_err(|error| trust_error(&error))
 }
 
-fn verify_signer(tool: &Path, package: &Path, publisher: &str, require_current_validity: bool) -> Result<()> {
-    let mut archive = ZipArchive::new(File::open(package)?)
-        .map_err(|error| PublisherError::Invalid(format!("could not read source MSIX: {error}")))?;
-    let mut signature = Vec::new();
-    archive
-        .by_name("AppxSignature.p7x")
-        .map_err(|_| PublisherError::Invalid("source MSIX is not signed".to_owned()))?
-        .read_to_end(&mut signature)?;
-    let workspace = Workspace::create()?;
-    let signature_path = workspace.write("AppxSignature.p7x", &signature)?;
-    let output = run(
-        tool,
-        "MSIX signature inspection",
-        &[
-            "portable".to_owned(),
-            "inspect-pkcs7".to_owned(),
-            path_argument(&signature_path)?,
-        ],
-    )?;
-    let report: serde_json::Value = serde_json::from_slice(&output)
-        .map_err(|_| PublisherError::Tool("psign-tool returned an unreadable signature report".to_owned()))?;
-    let encoded = report["signers"][0]["signer_certificate_der_base64"]
-        .as_str()
-        .ok_or_else(|| PublisherError::Invalid("source MSIX signature has no signer certificate".to_owned()))?;
-    let certificate = BASE64
-        .decode(encoded)
-        .map_err(|_| PublisherError::Invalid("source MSIX signer certificate is not valid base64".to_owned()))?;
-    check_signing_certificate(&certificate, publisher, require_current_validity)
+/// Verifies digests, CMS signature, publisher subject match, Code Signing EKU, and current
+/// certificate validity without checking a trust store (used after inline signing in `package`).
+pub(crate) fn verify_package_signature(package: &Path, publisher: &str) -> Result<()> {
+    let bytes = std::fs::read(package)?;
+    let certificate = verify_msix_signature_without_trust(&bytes, "msix")
+        .map_err(|error| PublisherError::Invalid(format!("MSIX signature verification failed: {error:#}")))?;
+    check_signing_certificate(&certificate, publisher, true)
 }
 
+fn trust_error(error: &impl std::fmt::Display) -> PublisherError {
+    PublisherError::Invalid(format!(
+        "MSIX signature trust verification failed: {error:#}\n\
+         Pass --trusted-ca with the signing root certificate when it is not trusted by default."
+    ))
+}
 /// Requires the signer subject to match the package publisher, the Code Signing EKU and, when
 /// `require_current_validity` is set, current validity.
 pub(crate) fn check_signing_certificate(der: &[u8], publisher: &str, require_current_validity: bool) -> Result<()> {
@@ -288,113 +205,12 @@ fn quote_value(value: &str) -> String {
     }
 }
 
-fn path_argument(path: &Path) -> Result<String> {
-    let value = path
-        .to_str()
-        .ok_or_else(|| PublisherError::Invalid(format!("path is not valid Unicode: {}", path.display())))?;
-    if value.contains(['\r', '\n']) {
-        return Err(PublisherError::Invalid(format!(
-            "path contains a line break: {value:?}"
-        )));
-    }
-    Ok(value.to_owned())
-}
-
-/// Runs `psign-tool @<response file>` and returns standard output.
-fn run(tool: &Path, operation: &str, arguments: &[String]) -> Result<Vec<u8>> {
-    let workspace = Workspace::create()?;
-    let response_path = workspace.write("arguments.rsp", response_file(arguments).as_bytes())?;
-    // `Command` escapes arguments for `cmd.exe` when `tool` is a `.cmd` shim.
-    let output = Command::new(tool)
-        .arg(format!("@{}", path_argument(&response_path)?))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| PublisherError::Tool(format!("could not start {}: {error}", tool.display())))?;
-    drop(workspace);
-    if output.status.success() {
-        return Ok(output.stdout);
-    }
-    Err(PublisherError::Tool(format!(
-        "{operation} with psign-tool failed ({}): {}",
-        output.status,
-        failure_message(&output.stdout, &output.stderr)
-    )))
-}
-
-/// Formats arguments as a psign-tool response file: one quoted argument per line,
-/// with doubled quotes encoding a literal quote.
-fn response_file(arguments: &[String]) -> String {
-    arguments
-        .iter()
-        .map(|argument| format!("\"{}\"\n", argument.replace('"', "\"\"")))
-        .collect()
-}
-
-/// Uses standard error, or standard output when it is empty.
-fn failure_message(stdout: &[u8], stderr: &[u8]) -> String {
-    let message = String::from_utf8_lossy(stderr).trim().to_owned();
-    if message.is_empty() {
-        String::from_utf8_lossy(stdout).trim().to_owned()
-    } else {
-        message
-    }
-}
-
-/// A private temporary directory removed on drop.
-struct Workspace {
-    path: PathBuf,
-}
-
-impl Workspace {
-    fn create() -> Result<Self> {
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        // The clock separates processes that reuse a PID; the sequence separates calls within one.
-        let nonce = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|error| PublisherError::Invalid(format!("system clock is before Unix epoch: {error}")))?
-            .as_nanos();
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("pinget-psign-{}-{nonce}-{sequence}", std::process::id()));
-        #[cfg_attr(not(unix), allow(unused_mut, reason = "permissions are only set on Unix"))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&path)?;
-        Ok(Self { path })
-    }
-
-    fn write(&self, name: &str, contents: &[u8]) -> Result<PathBuf> {
-        let path = self.path.join(name);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path)?;
-        file.write_all(contents)?;
-        Ok(path)
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
 
-    #[test]
-    fn missing_explicit_tool_is_not_found() {
-        assert!(find_psign_tool(Some(Path::new("definitely-missing-psign-tool"))).is_none());
-    }
+    use super::*;
 
     // Self-signed P-256 certificates for `CN=Pinget Signer, O="Example, Inc."`, generated with
     // .NET `CertificateRequest`: Code Signing EKU valid 2020-2120, Server Authentication EKU
@@ -413,18 +229,6 @@ mod tests {
             Err(PublisherError::Invalid(message)) => message,
             other => panic!("expected an invalid-certificate error, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn missing_explicit_tool_reports_the_path() {
-        let missing = Path::new("definitely-missing-psign-tool");
-        let Err(PublisherError::Tool(message)) = require_psign_tool(Some(missing)) else {
-            panic!("missing explicit tool must fail");
-        };
-        assert!(
-            message.contains("psign-tool does not exist at definitely-missing-psign-tool"),
-            "{message}"
-        );
     }
 
     #[test]
@@ -466,84 +270,5 @@ mod tests {
         assert_eq!(attribute_value(&integer), "#020105");
         let text = x509_cert::attr::AttributeValue::from_der(&[0x0c, 0x02, b'#', b'x']).expect("UTF8String");
         assert_eq!(attribute_value(&text), "\"#x\"");
-    }
-
-    #[test]
-    fn response_file_quotes_every_argument_on_its_own_line() {
-        assert_eq!(
-            response_file(&[
-                "--password=p@ss \"word\" %PATH%".to_owned(),
-                "C:\\a b\\c.msix".to_owned(),
-                String::new(),
-            ]),
-            "\"--password=p@ss \"\"word\"\" %PATH%\"\n\"C:\\a b\\c.msix\"\n\"\"\n"
-        );
-    }
-
-    #[test]
-    fn failure_message_prefers_stderr_over_stdout() {
-        assert_eq!(failure_message(b"ignored", b" digest mismatch\n"), "digest mismatch");
-        assert_eq!(failure_message(b"stdout detail", b"  "), "stdout detail");
-        assert_eq!(failure_message(b"", b"verification error"), "verification error");
-    }
-
-    #[test]
-    fn workspaces_created_back_to_back_are_distinct() {
-        let first = Workspace::create().expect("first workspace");
-        let second = Workspace::create().expect("second workspace");
-        assert_ne!(first.path, second.path);
-        let path = first.path.clone();
-        drop(first);
-        assert!(!path.exists());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn batch_shim_receives_response_file_through_paths_with_spaces() {
-        let root = tempfile_root();
-        let directory = root.join("fake psign & (tool)");
-        fs::create_dir_all(&directory).expect("tool directory");
-        let tool = directory.join("fake-psign-tool.cmd");
-        let captured = root.join("captured.rsp");
-        fs::write(
-            &tool,
-            format!(
-                "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset \"RSP=%~1\"\r\ncopy /y \"%RSP:~1%\" \"{}\" >nul\r\necho digest verification failed 1>&2\r\nexit /b 7\r\n",
-                captured.display()
-            ),
-        )
-        .expect("fake tool");
-
-        let error = verify(
-            &tool,
-            Path::new("C:\\a b\\source2.msix"),
-            SUBJECT,
-            &[],
-            SignaturePolicy::NewlySigned,
-        )
-        .expect_err("fake tool fails");
-        let PublisherError::Tool(message) = error else {
-            panic!("expected tool error");
-        };
-        assert!(
-            message.starts_with("MSIX digest verification with psign-tool failed"),
-            "{message}"
-        );
-        assert!(message.contains("digest verification failed"), "{message}");
-        let response = fs::read_to_string(&captured).expect("captured response file");
-        assert!(response.contains("\"portable\"\n\"verify-msix\"\n"), "{response}");
-        assert!(response.ends_with("\"C:\\a b\\source2.msix\"\n"), "{response}");
-        fs::remove_dir_all(&root).expect("cleanup");
-    }
-
-    #[cfg(windows)]
-    fn tempfile_root() -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("pinget-psign-test-{}-{nanos}", std::process::id()));
-        fs::create_dir(&path).expect("test root");
-        path
     }
 }

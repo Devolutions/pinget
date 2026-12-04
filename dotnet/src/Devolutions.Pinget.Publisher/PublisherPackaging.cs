@@ -16,10 +16,12 @@ public static partial class PublisherPackaging
     private static readonly byte[] LogoPng = Convert.FromHexString(
         "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000b49444154789c636000020000050001a5f645400000000049454e44ae426082");
 
+    /// <summary>Reports bundled signature verification and compression capabilities.</summary>
+    /// <param name="psignToolPath">Obsolete compatibility parameter; ignored.</param>
     public static PublisherDoctorResult Doctor(string? psignToolPath = null) =>
         new(
             System.Runtime.InteropServices.RuntimeInformation.OSDescription,
-            PsignTool.Find(psignToolPath),
+            null,
             MsZipCompressor.IsAvailable());
 
     /// <summary>
@@ -27,14 +29,16 @@ public static partial class PublisherPackaging
     /// </summary>
     /// <remarks>
     /// Signature trust uses <paramref name="trustedCertificateAuthorities"/> when given; otherwise the
-    /// Windows trust store on Windows and Microsoft AuthRoot anchors elsewhere.
+    /// Windows Authenticode policy on Windows and operating-system root certificates elsewhere.
+    /// Portable verification uses embedded chain certificates; it does not download AuthRoot anchors or missing intermediates.
+    /// The legacy <paramref name="psignToolPath"/> parameter is ignored.
     /// </remarks>
     public static PublisherVerifyResult VerifyDestination(
         string destinationDirectory,
         string? psignToolPath = null,
         IReadOnlyList<string>? trustedCertificateAuthorities = null) =>
         VerifyDestination(
-            destinationDirectory, psignToolPath, TrustedAnchors(trustedCertificateAuthorities), SignaturePolicy.Published, adoptable: null);
+            destinationDirectory, TrustedAnchors(trustedCertificateAuthorities), SignaturePolicy.Published, adoptable: null);
 
     /// <summary>
     /// Verifies an owned destination. Files missing from the marker are accepted only when
@@ -42,7 +46,6 @@ public static partial class PublisherPackaging
     /// </summary>
     private static PublisherVerifyResult VerifyDestination(
         string destinationDirectory,
-        string? psignToolPath,
         IReadOnlyList<string> trustedAnchors,
         SignaturePolicy policy,
         JsonObject? adoptable)
@@ -115,12 +118,29 @@ public static partial class PublisherPackaging
         var unsigned = marker["unsignedDevelopment"]?.GetValue<bool>() ?? false;
         if (!unsigned)
         {
-            var psignTool = PsignTool.Require(psignToolPath);
             var publisher = marker["publisher"]?.GetValue<string>()
                 ?? throw new PublisherException("Publisher ownership marker has no publisher.");
-            PsignTool.Verify(psignTool, packagePath, publisher, trustedAnchors, policy);
+            PsignTool.Verify(packagePath, publisher, trustedAnchors, policy);
         }
         return new PublisherVerifyResult(true, "published WinGet v2 static source", inventory.Count, marker["buildId"]?.GetValue<string>());
+    }
+
+    /// <summary>Signs an MSIX-family package atomically in-process using Devolutions.Psign.Signing.</summary>
+    public static PublisherSignResult Sign(string msixPath, PublisherSigningOptions signing)
+    {
+        if (string.IsNullOrWhiteSpace(msixPath))
+            throw new PublisherException("MSIX path must not be empty.");
+        if (signing is null)
+            throw new PublisherException("Signing options must not be null.");
+
+        var msixFullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(msixPath));
+        if (Path.GetDirectoryName(msixFullPath) is null)
+            throw new PublisherException("MSIX path must not be a filesystem root.");
+        EnsureSafePathOrAncestors(msixFullPath);
+        if (Directory.Exists(msixFullPath) || !File.Exists(msixFullPath))
+            throw new PublisherException($"Source MSIX does not exist: {msixFullPath}");
+
+        return PsignSigner.SignFile(msixFullPath, signing);
     }
 
     public static PublisherPackageResult Package(PublisherPackageOptions options)
@@ -140,6 +160,13 @@ public static partial class PublisherPackaging
         if (Directory.Exists(msixFullPath))
             throw new PublisherException($"MSIX output path is a directory: {msixFullPath}");
         PublisherWorkspace.EnsureDisjoint(state, msixFullPath, "state", "msix");
+
+        var hasSigning = options.Signing?.HasAnySigningConfiguration() == true;
+        if (hasSigning)
+        {
+            PsignSigner.ValidateMsixExtension(msixFullPath);
+            PsignSigner.ValidateOptions(options.Signing!);
+        }
 
         string? destination = null;
         if (options.DestinationDirectory is not null)
@@ -224,9 +251,35 @@ public static partial class PublisherPackaging
         EnsureSafePathOrAncestors(msixFullPath);
         if (Directory.Exists(msixFullPath))
             throw new PublisherException($"MSIX output path is a directory: {msixFullPath}");
-        WriteBytesAtomically(msixFullPath, msixBytes);
 
-        var packageHash = Convert.ToHexString(SHA256.HashData(msixBytes)).ToLowerInvariant();
+        string packageHash;
+        if (hasSigning)
+        {
+            var extension = Path.GetExtension(msixFullPath);
+            var tempPath = Path.Combine(msixParent, $".pinget-package-{Guid.NewGuid():N}{extension}");
+            try
+            {
+                File.WriteAllBytes(tempPath, msixBytes);
+                _ = PsignSigner.SignFile(tempPath, options.Signing!);
+                PsignTool.VerifyPackageSignature(tempPath, options.Publisher);
+                File.Move(tempPath, msixFullPath, overwrite: true);
+                packageHash = HashFile(msixFullPath);
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try { File.Delete(tempPath); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
+            }
+        }
+        else
+        {
+            WriteBytesAtomically(msixFullPath, msixBytes);
+            packageHash = Convert.ToHexString(SHA256.HashData(msixBytes)).ToLowerInvariant();
+        }
+
         return new PublisherPackageResult(
             buildId,
             msixFullPath,
@@ -265,27 +318,62 @@ public static partial class PublisherPackaging
             throw new PublisherException("Publisher state directory must not be empty.");
         if (string.IsNullOrWhiteSpace(options.DestinationDirectory))
             throw new PublisherException("Publication destination must not be empty.");
-        if (string.IsNullOrWhiteSpace(options.MsixPath))
+
+        var hasMsix = !string.IsNullOrWhiteSpace(options.MsixPath);
+        var hasAnyIdentity = options.PackageName is not null
+            || options.Publisher is not null
+            || options.PackageVersion is not null;
+        var hasSigning = options.Signing?.HasAnySigningConfiguration() == true;
+
+        if (options.MsixPath is not null && !hasMsix && !hasAnyIdentity)
             throw new PublisherException("Source MSIX path must not be empty.");
+
+        if (hasMsix && hasAnyIdentity)
+            throw new PublisherException("Do not combine --msix with --name, --publisher, or --version.");
+        if (options.UnsignedDevelopment && hasSigning)
+            throw new PublisherException("Do not combine --unsigned-development with signing options.");
+
+        Version? inlineVersion = null;
+        if (!hasMsix)
+        {
+            if (string.IsNullOrWhiteSpace(options.PackageName)
+                || string.IsNullOrWhiteSpace(options.Publisher)
+                || string.IsNullOrWhiteSpace(options.PackageVersion))
+                throw new PublisherException("Provide --msix or all of --name, --publisher, and --version.");
+            ValidateIdentity(options.PackageName, options.Publisher);
+            inlineVersion = ParsePackageVersion(options.PackageVersion);
+            if (!options.UnsignedDevelopment && !hasSigning)
+                throw new PublisherException(
+                    "Provide signing options (such as --pfx, --cert-sha1, --azure-key-vault-url, or --artifact-signing-*) or pass a pre-signed --msix file.");
+        }
+
+        if (hasSigning)
+            PsignSigner.ValidateOptions(options.Signing!);
+
         var state = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.StateDirectory));
         var destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.DestinationDirectory));
-        var msixFullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.MsixPath));
         var destinationParent = Path.GetDirectoryName(destination)
             ?? throw new PublisherException("Publication destination must not be a filesystem root.");
-        if (Path.GetDirectoryName(msixFullPath) is null)
-            throw new PublisherException("Source MSIX path must not be a filesystem root.");
         PublisherWorkspace.EnsureDisjoint(state, destination, "state", "destination");
-        PublisherWorkspace.EnsureDisjoint(state, msixFullPath, "state", "msix");
-        PublisherWorkspace.EnsureDisjoint(destination, msixFullPath, "destination", "msix");
         PublisherWorkspace.EnsureSafeExistingPath(state);
         if (!Directory.Exists(state))
             throw new PublisherException($"Publisher state does not exist: {state}");
         EnsureSafePathOrAncestors(destination);
         if (File.Exists(destination))
             throw new PublisherException($"Publication destination is a file: {destination}");
-        EnsureSafePathOrAncestors(msixFullPath);
-        if (Directory.Exists(msixFullPath) || !File.Exists(msixFullPath))
-            throw new PublisherException($"Source MSIX does not exist: {msixFullPath}");
+
+        string? msixFullPath = null;
+        if (hasMsix)
+        {
+            msixFullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.MsixPath!));
+            if (Path.GetDirectoryName(msixFullPath) is null)
+                throw new PublisherException("Source MSIX path must not be a filesystem root.");
+            PublisherWorkspace.EnsureDisjoint(state, msixFullPath, "state", "msix");
+            PublisherWorkspace.EnsureDisjoint(destination, msixFullPath, "destination", "msix");
+            EnsureSafePathOrAncestors(msixFullPath);
+            if (Directory.Exists(msixFullPath) || !File.Exists(msixFullPath))
+                throw new PublisherException($"Source MSIX does not exist: {msixFullPath}");
+        }
 
         using (var existingState = PublisherWorkspace.OpenState(state, create: false))
         {
@@ -300,7 +388,6 @@ public static partial class PublisherPackaging
         using var destinationLock = new FileStream(destinationLockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
         var trustedAnchors = TrustedAnchors(options.TrustedCertificateAuthorities);
-        var psignTool = options.UnsignedDevelopment ? null : PsignTool.Require(options.PsignToolPath);
 
         var workspace = new PublisherWorkspace(state);
         var buildId = options.BuildId ?? workspace.Status().LastBuildId
@@ -312,7 +399,7 @@ public static partial class PublisherPackaging
         var expectedIndexHash = ReadSnapshotIndexHash(buildPath);
         var profile = PublisherWorkspace.SnapshotProfile(buildPath);
         var packageFileName = profile == "homebrew" ? "brew.msix" : "source2.msix";
-        if (profile == "homebrew" && !string.Equals(Path.GetFileName(msixFullPath), packageFileName, StringComparison.Ordinal))
+        if (hasMsix && profile == "homebrew" && !string.Equals(Path.GetFileName(msixFullPath!), packageFileName, StringComparison.Ordinal))
             throw new PublisherException("Homebrew profile requires the signed package file to be named brew.msix.");
 
         var stagingRoot = Path.Combine(state, $".publish-{Guid.NewGuid():N}");
@@ -323,16 +410,48 @@ public static partial class PublisherPackaging
         try
         {
             var stagedPackage = Path.Combine(stagingRoot, packageFileName);
-            EnsureSafePathOrAncestors(msixFullPath);
-            if (Directory.Exists(msixFullPath) || !File.Exists(msixFullPath))
-                throw new PublisherException($"Source MSIX does not exist: {msixFullPath}");
-            File.Copy(msixFullPath, stagedPackage, overwrite: false);
-            if (OperatingSystem.IsWindows())
-                File.SetAttributes(stagedPackage, FileAttributes.Normal);
+            if (!hasMsix)
+            {
+                var indexBytes = File.ReadAllBytes(Path.Combine(buildPath, "Public", "index.db"));
+                var actualIndexHash = Convert.ToHexString(SHA256.HashData(indexBytes)).ToLowerInvariant();
+                if (!string.Equals(actualIndexHash, expectedIndexHash, StringComparison.Ordinal))
+                    throw new PublisherException("Snapshot v2 index hash does not match snapshot metadata.");
+
+                var msixBytes = MsixPackageWriter.Write(
+                [
+                    ("AppxManifest.xml", AppxManifest(options.PackageName!, options.Publisher!, inlineVersion!)),
+                    ("Assets/StoreLogo.png", LogoPng),
+                    ("Assets/Logo150.png", LogoPng),
+                    ("Assets/Logo44.png", LogoPng),
+                    ("Public/index.db", indexBytes),
+                ]);
+                File.WriteAllBytes(stagedPackage, msixBytes);
+                if (!options.UnsignedDevelopment)
+                    _ = PsignSigner.SignFile(stagedPackage, options.Signing!);
+            }
+            else
+            {
+                EnsureSafePathOrAncestors(msixFullPath!);
+                if (Directory.Exists(msixFullPath) || !File.Exists(msixFullPath))
+                    throw new PublisherException($"Source MSIX does not exist: {msixFullPath}");
+                File.Copy(msixFullPath, stagedPackage, overwrite: false);
+                if (OperatingSystem.IsWindows())
+                    File.SetAttributes(stagedPackage, FileAttributes.Normal);
+
+                if (hasSigning)
+                {
+                    _ = InspectStagedMsix(
+                        stagedPackage,
+                        expectedIndexHash,
+                        unsignedDevelopment: true,
+                        signedRejectionMessage: "Cannot combine signing options with an already-signed --msix file; omit signing options to publish the pre-signed package, or pass an unsigned --msix.");
+                    _ = PsignSigner.SignFile(stagedPackage, options.Signing!);
+                }
+            }
 
             var (packageName, publisher, version) = InspectStagedMsix(stagedPackage, expectedIndexHash, options.UnsignedDevelopment);
             if (!options.UnsignedDevelopment)
-                PsignTool.Verify(psignTool!, stagedPackage, publisher, trustedAnchors, SignaturePolicy.NewlySigned);
+                PsignTool.Verify(stagedPackage, publisher, trustedAnchors, SignaturePolicy.NewlySigned);
 
             PublisherWorkspace.EnsureSafeExistingPath(destination);
             Directory.CreateDirectory(destination);
@@ -361,7 +480,6 @@ public static partial class PublisherPackaging
                 // artifacts of this snapshot left by an interrupted publication are adopted.
                 var verified = VerifyDestination(
                     destination,
-                    options.PsignToolPath,
                     trustedAnchors,
                     reuse ? SignaturePolicy.Published : SignaturePolicy.Superseded,
                     snapshotArtifacts);
@@ -475,7 +593,7 @@ public static partial class PublisherPackaging
             onCommitStep?.Invoke(CommitStep.AfterPackageSwap, destination);
             WriteJsonAtomically(markerPath, updatedMarker);
             PublisherWorkspace.RecordPublished(state, buildId);
-            return VerifyDestination(destination, options.PsignToolPath, trustedAnchors, SignaturePolicy.Published, adoptable: null);
+            return VerifyDestination(destination, trustedAnchors, SignaturePolicy.Published, adoptable: null);
         }
         finally
         {
@@ -757,7 +875,8 @@ public static partial class PublisherPackaging
     private static (string PackageName, string Publisher, Version Version) InspectStagedMsix(
         string stagedPackage,
         string expectedIndexHash,
-        bool unsignedDevelopment)
+        bool unsignedDevelopment,
+        string? signedRejectionMessage = null)
     {
         string? rawName;
         string? rawPublisher;
@@ -786,7 +905,9 @@ public static partial class PublisherPackaging
         if (!string.Equals(actualIndexHash, expectedIndexHash, StringComparison.Ordinal))
             throw new PublisherException("MSIX contains a v2 index different from the published build.");
         if (unsignedDevelopment && hasSignature)
-            throw new PublisherException("Cannot publish a signed MSIX with --unsigned-development; omit --unsigned-development so signature verification runs.");
+            throw new PublisherException(
+                signedRejectionMessage
+                ?? "Cannot publish a signed MSIX with --unsigned-development; omit --unsigned-development so signature verification runs.");
         return (packageName, publisher, version);
     }
 

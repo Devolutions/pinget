@@ -327,12 +327,11 @@ public sealed class PublisherPackagingTests
         var build = new PublisherWorkspace(state).Build(new PublisherBuildOptions(input, state));
         var packaged = PublisherPackaging.Package(
             new PublisherPackageOptions(state, Path.Combine(temp.Path, "unsigned.msix"), PackageName, Publisher, "1.0.0.0", BuildId: build.BuildId));
-        var fakeTool = CreateNoOpVerifyTool(temp.Path);
 
         var error = Assert.Throws<PublisherException>(() => PublisherPackaging.Publish(
-            new PublisherPublishOptions(state, destination, packaged.MsixPath, UnsignedDevelopment: false, PsignToolPath: fakeTool, BuildId: build.BuildId)));
+            new PublisherPublishOptions(state, destination, packaged.MsixPath, UnsignedDevelopment: false, BuildId: build.BuildId)));
 
-        Assert.Contains("source MSIX is not signed", error.Message, StringComparison.Ordinal);
+        Assert.Contains("signature", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.False(Directory.Exists(destination));
         Assert.Null(new PublisherWorkspace(state).Status().LastPublishedBuildId);
         Assert.Empty(Directory.EnumerateDirectories(state, ".publish-*"));
@@ -590,7 +589,7 @@ public sealed class PublisherPackagingTests
     }
 
     [Fact]
-    public void Publish_MissingSigningTool_DoesNotExposeAnIndexOrRecordPublication()
+    public void Publish_MissingCompatibilityToolStillVerifiesSignatureAndPreservesPublicationState()
     {
         using var temp = new TempDirectory();
         var input = CopyFixture("multi", Path.Combine(temp.Path, "manifests"));
@@ -614,7 +613,8 @@ public sealed class PublisherPackagingTests
 
         var error = Assert.Throws<PublisherException>(() => PublisherPackaging.Publish(options));
 
-        Assert.Contains("psign-tool does not exist at", error.Message, StringComparison.Ordinal);
+        Assert.Contains("signature", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("psign-tool", error.Message, StringComparison.Ordinal);
         Assert.False(Directory.Exists(destination));
         Assert.False(File.Exists(Path.Combine(destination, "source2.msix")));
         Assert.False(File.Exists(Path.Combine(destination, ".pinget-publisher.json")));
@@ -680,15 +680,13 @@ public sealed class PublisherPackagingTests
     }
 
     [Fact]
-    public void Publish_FailedSignatureTool_DoesNotExposeAnIndexOrRecordPublication()
+    public void Publish_InvalidSignature_DoesNotExposeAnIndexOrRecordPublication()
     {
         using var temp = new TempDirectory();
         var input = CopyFixture("multi", Path.Combine(temp.Path, "manifests"));
         var state = Path.Combine(temp.Path, "state");
         var destination = Path.Combine(temp.Path, "published");
         var build = new PublisherWorkspace(state).Build(new PublisherBuildOptions(input, state));
-        var where = Path.Combine(Environment.SystemDirectory, "where.exe");
-        Assert.True(File.Exists(where), "Windows where.exe is required for the controlled failing-tool case.");
         var packaged = PublisherPackaging.Package(new PublisherPackageOptions(
             state,
             Path.Combine(temp.Path, "source.msix"),
@@ -701,12 +699,12 @@ public sealed class PublisherPackagingTests
             destination,
             packaged.MsixPath,
             UnsignedDevelopment: false,
-            PsignToolPath: where,
+            PsignToolPath: "ignored-invalid-tool",
             BuildId: build.BuildId);
 
         var error = Assert.Throws<PublisherException>(() => PublisherPackaging.Publish(options));
 
-        Assert.Contains("MSIX digest verification with psign-tool failed", error.Message, StringComparison.Ordinal);
+        Assert.Contains("signature", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.False(Directory.Exists(destination));
         Assert.False(File.Exists(Path.Combine(destination, "source2.msix")));
         Assert.Null(new PublisherWorkspace(state).Status().LastPublishedBuildId);
@@ -969,20 +967,6 @@ public sealed class PublisherPackagingTests
         using var stream = archive.CreateEntry(entryName).Open();
         stream.Write(entryData);
         return outputMsixPath;
-    }
-
-    private static string CreateNoOpVerifyTool(string directory)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            var cmd = Path.Combine(directory, "noop-psign-tool.cmd");
-            File.WriteAllText(cmd, "@echo off\r\nexit /b 0\r\n", new UTF8Encoding(false));
-            return cmd;
-        }
-        var sh = Path.Combine(directory, "noop-psign-tool");
-        File.WriteAllText(sh, "#!/bin/sh\nexit 0\n", new UTF8Encoding(false));
-        File.SetUnixFileMode(sh, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        return sh;
     }
 
     private static string CopyFixture(string name, string destination)

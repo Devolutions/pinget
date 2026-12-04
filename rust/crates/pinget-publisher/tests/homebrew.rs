@@ -235,6 +235,7 @@ fn pinned_import_mirrors_exact_bytes_and_emits_deterministic_manifest_and_report
         publisher: "CN=Pinget Homebrew".into(),
         version: "1.0.0.0".into(),
         destination: None,
+        signing: None,
     })
     .expect("package Homebrew snapshot with brew.msix name");
     let destination = fixture.root.join("static");
@@ -242,10 +243,9 @@ fn pinned_import_mirrors_exact_bytes_and_emits_deterministic_manifest_and_report
         state: fixture.root.join("state"),
         build_id: Some(build.build_id),
         destination: destination.clone(),
-        msix,
+        msix: Some(msix),
         unsigned_development: true,
-        psign_tool: None,
-        trusted_ca: Vec::new(),
+        ..Default::default()
     })
     .expect("publish Homebrew snapshot");
     assert!(destination.join("brew.msix").is_file());

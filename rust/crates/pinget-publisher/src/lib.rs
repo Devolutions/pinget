@@ -6,6 +6,7 @@
 //! publishing invariants; it is not a full manifest-schema validator.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -30,6 +31,7 @@ use zip::ZipArchive;
 pub mod homebrew;
 mod msix;
 mod psign;
+mod psign_sign;
 #[cfg(test)]
 mod review_b_tests;
 #[cfg(test)]
@@ -175,14 +177,241 @@ pub struct VerifyReport {
     pub build_id: Option<String>,
 }
 
-/// Inputs required to create an unsigned source MSIX from an immutable snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Options for built-in in-process MSIX Authenticode signing, aligned with `psign-tool sign`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SigningOptions {
+    /// Signing mode (`auto` or `portable`; falls back to `PSIGN_TOOL_MODE`).
+    pub mode: Option<String>,
+    /// Path to a PFX/PKCS#12 signing certificate.
+    pub pfx: Option<PathBuf>,
+    /// Password for `--pfx`.
+    pub password: Option<String>,
+    /// SHA-1 certificate thumbprint in the portable certificate store.
+    pub cert_sha1: Option<String>,
+    /// Portable certificate store root directory (defaults to `PSIGN_CERT_STORE`).
+    pub cert_store_dir: Option<PathBuf>,
+    /// Use machine scope in the portable certificate store.
+    pub machine_store: bool,
+    /// Portable certificate store name (default `MY`).
+    pub store_name: Option<String>,
+    /// File digest algorithm (`sha256`, `sha384`, or `sha512`; default `sha256`).
+    pub digest: Option<String>,
+    /// RFC 3161 timestamp server URL.
+    pub timestamp_url: Option<String>,
+    /// Timestamp digest algorithm (`sha1`, `sha256`, `sha384`, or `sha512`; default `sha256`).
+    pub timestamp_digest: Option<String>,
+    /// Additional chain/intermediate certificate files to embed.
+    pub additional_certs: Vec<PathBuf>,
+    /// Azure Key Vault URL.
+    pub azure_key_vault_url: Option<String>,
+    /// Azure Key Vault certificate name.
+    pub azure_key_vault_certificate: Option<String>,
+    /// Azure Key Vault certificate version.
+    pub azure_key_vault_certificate_version: Option<String>,
+    /// Azure Key Vault client ID.
+    pub azure_key_vault_client_id: Option<String>,
+    /// Azure Key Vault client secret.
+    pub azure_key_vault_client_secret: Option<String>,
+    /// Azure Key Vault tenant ID.
+    pub azure_key_vault_tenant_id: Option<String>,
+    /// Azure Key Vault bearer access token.
+    pub azure_key_vault_accesstoken: Option<String>,
+    /// Authenticate to Azure Key Vault using managed identity.
+    pub azure_key_vault_managed_identity: bool,
+    /// Azure Key Vault credential type.
+    pub azure_key_vault_credential_type: Option<String>,
+    /// Azure AD / Entra ID authority URL.
+    pub azure_authority: Option<String>,
+    /// Azure Artifact Signing metadata JSON file.
+    pub artifact_signing_metadata: Option<PathBuf>,
+    /// Azure Artifact Signing region.
+    pub artifact_signing_region: Option<String>,
+    /// Azure Artifact Signing endpoint URL.
+    pub artifact_signing_endpoint: Option<String>,
+    /// Azure Artifact Signing account name.
+    pub artifact_signing_account_name: Option<String>,
+    /// Azure Artifact Signing certificate profile name.
+    pub artifact_signing_profile_name: Option<String>,
+    /// Azure Artifact Signing signature algorithm.
+    pub artifact_signing_signature_algorithm: Option<String>,
+    /// Azure Artifact Signing API version.
+    pub artifact_signing_api_version: Option<String>,
+    /// Azure Artifact Signing correlation ID.
+    pub artifact_signing_correlation_id: Option<String>,
+    /// Azure Artifact Signing bearer access token.
+    pub artifact_signing_access_token: Option<String>,
+    /// Authenticate to Azure Artifact Signing using managed identity.
+    pub artifact_signing_managed_identity: bool,
+    /// Azure Artifact Signing managed identity resource ID.
+    pub artifact_signing_managed_identity_resource_id: Option<String>,
+    /// Azure Artifact Signing credential type.
+    pub artifact_signing_credential_type: Option<String>,
+    /// Azure Artifact Signing tenant ID.
+    pub artifact_signing_tenant_id: Option<String>,
+    /// Azure Artifact Signing client ID.
+    pub artifact_signing_client_id: Option<String>,
+    /// Azure Artifact Signing client secret.
+    pub artifact_signing_client_secret: Option<String>,
+    /// Azure Artifact Signing federated token file.
+    pub artifact_signing_federated_token_file: Option<PathBuf>,
+    /// Azure Artifact Signing authority URL.
+    pub artifact_signing_authority: Option<String>,
+    /// Override Artifact Signing endpoint base URL for testing.
+    pub artifact_signing_endpoint_base_url: Option<String>,
+}
+
+impl SigningOptions {
+    /// Returns true if any signing flag or option has been populated.
+    #[must_use]
+    pub fn has_any_configuration(&self) -> bool {
+        self.mode.is_some()
+            || self.pfx.is_some()
+            || self.password.is_some()
+            || self.cert_sha1.is_some()
+            || self.cert_store_dir.is_some()
+            || self.machine_store
+            || self.store_name.is_some()
+            || self.digest.is_some()
+            || self.timestamp_url.is_some()
+            || self.timestamp_digest.is_some()
+            || !self.additional_certs.is_empty()
+            || self.azure_key_vault_url.is_some()
+            || self.azure_key_vault_certificate.is_some()
+            || self.azure_key_vault_certificate_version.is_some()
+            || self.azure_key_vault_client_id.is_some()
+            || self.azure_key_vault_client_secret.is_some()
+            || self.azure_key_vault_tenant_id.is_some()
+            || self.azure_key_vault_accesstoken.is_some()
+            || self.azure_key_vault_managed_identity
+            || self.azure_key_vault_credential_type.is_some()
+            || self.azure_authority.is_some()
+            || self.artifact_signing_metadata.is_some()
+            || self.artifact_signing_region.is_some()
+            || self.artifact_signing_endpoint.is_some()
+            || self.artifact_signing_account_name.is_some()
+            || self.artifact_signing_profile_name.is_some()
+            || self.artifact_signing_signature_algorithm.is_some()
+            || self.artifact_signing_api_version.is_some()
+            || self.artifact_signing_correlation_id.is_some()
+            || self.artifact_signing_access_token.is_some()
+            || self.artifact_signing_managed_identity
+            || self.artifact_signing_managed_identity_resource_id.is_some()
+            || self.artifact_signing_credential_type.is_some()
+            || self.artifact_signing_tenant_id.is_some()
+            || self.artifact_signing_client_id.is_some()
+            || self.artifact_signing_client_secret.is_some()
+            || self.artifact_signing_federated_token_file.is_some()
+            || self.artifact_signing_authority.is_some()
+            || self.artifact_signing_endpoint_base_url.is_some()
+    }
+}
+
+impl fmt::Debug for SigningOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigningOptions")
+            .field("mode", &self.mode)
+            .field("pfx", &self.pfx)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("cert_sha1", &self.cert_sha1)
+            .field("cert_store_dir", &self.cert_store_dir)
+            .field("machine_store", &self.machine_store)
+            .field("store_name", &self.store_name)
+            .field("digest", &self.digest)
+            .field("timestamp_url", &self.timestamp_url)
+            .field("timestamp_digest", &self.timestamp_digest)
+            .field("additional_certs", &self.additional_certs)
+            .field("azure_key_vault_url", &self.azure_key_vault_url)
+            .field("azure_key_vault_certificate", &self.azure_key_vault_certificate)
+            .field(
+                "azure_key_vault_certificate_version",
+                &self.azure_key_vault_certificate_version,
+            )
+            .field("azure_key_vault_client_id", &self.azure_key_vault_client_id)
+            .field(
+                "azure_key_vault_client_secret",
+                &self.azure_key_vault_client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("azure_key_vault_tenant_id", &self.azure_key_vault_tenant_id)
+            .field(
+                "azure_key_vault_accesstoken",
+                &self.azure_key_vault_accesstoken.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "azure_key_vault_managed_identity",
+                &self.azure_key_vault_managed_identity,
+            )
+            .field("azure_key_vault_credential_type", &self.azure_key_vault_credential_type)
+            .field("azure_authority", &self.azure_authority)
+            .field("artifact_signing_metadata", &self.artifact_signing_metadata)
+            .field("artifact_signing_region", &self.artifact_signing_region)
+            .field("artifact_signing_endpoint", &self.artifact_signing_endpoint)
+            .field("artifact_signing_account_name", &self.artifact_signing_account_name)
+            .field("artifact_signing_profile_name", &self.artifact_signing_profile_name)
+            .field(
+                "artifact_signing_signature_algorithm",
+                &self.artifact_signing_signature_algorithm,
+            )
+            .field("artifact_signing_api_version", &self.artifact_signing_api_version)
+            .field("artifact_signing_correlation_id", &self.artifact_signing_correlation_id)
+            .field(
+                "artifact_signing_access_token",
+                &self.artifact_signing_access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "artifact_signing_managed_identity",
+                &self.artifact_signing_managed_identity,
+            )
+            .field(
+                "artifact_signing_managed_identity_resource_id",
+                &self.artifact_signing_managed_identity_resource_id,
+            )
+            .field(
+                "artifact_signing_credential_type",
+                &self.artifact_signing_credential_type,
+            )
+            .field("artifact_signing_tenant_id", &self.artifact_signing_tenant_id)
+            .field("artifact_signing_client_id", &self.artifact_signing_client_id)
+            .field(
+                "artifact_signing_client_secret",
+                &self.artifact_signing_client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "artifact_signing_federated_token_file",
+                &self.artifact_signing_federated_token_file,
+            )
+            .field("artifact_signing_authority", &self.artifact_signing_authority)
+            .field(
+                "artifact_signing_endpoint_base_url",
+                &self.artifact_signing_endpoint_base_url,
+            )
+            .finish()
+    }
+}
+
+/// Result of in-process MSIX signing (`repository sign`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SignReport {
+    /// Path to the signed MSIX package.
+    pub msix_path: PathBuf,
+    /// Always true on success.
+    pub signed: bool,
+    /// Normalized file digest algorithm used.
+    pub digest_algorithm: String,
+    /// Whether an RFC 3161 timestamp was applied.
+    pub timestamped: bool,
+    /// Bundled signing backend identifier.
+    pub signing_backend: String,
+}
+
+/// Inputs required to create an unsigned or signed source MSIX from an immutable snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackageOptions {
     /// Publisher state directory.
     pub state: PathBuf,
     /// Snapshot to package; `None` selects the latest successful snapshot.
     pub build_id: Option<String>,
-    /// Output path for the unsigned MSIX package.
+    /// Output path for the MSIX package.
     pub msix: PathBuf,
     /// Stable AppX package identity name.
     pub name: String,
@@ -192,9 +421,11 @@ pub struct PackageOptions {
     pub version: String,
     /// Optional destination directory for pre-flight ownership and version validation.
     pub destination: Option<PathBuf>,
+    /// Optional built-in code signing configuration; when `None`, emits an unsigned MSIX.
+    pub signing: Option<SigningOptions>,
 }
 
-/// Summary of a packaged unsigned source MSIX.
+/// Summary of a packaged source MSIX.
 ///
 /// The serialized form is the shared CLI JSON contract for `repository package`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -202,7 +433,7 @@ pub struct PackageOptions {
 pub struct PackageReport {
     /// Snapshot packaged into the MSIX.
     pub build_id: String,
-    /// Output path of the written unsigned MSIX.
+    /// Output path of the written MSIX.
     pub msix_path: PathBuf,
     /// AppX package identity name.
     pub package_name: String,
@@ -212,12 +443,12 @@ pub struct PackageReport {
     pub package_version: String,
     /// Lowercase hex SHA-256 of `Public/index.db`.
     pub index_hash: String,
-    /// Lowercase hex SHA-256 of the written unsigned MSIX bytes.
+    /// Lowercase hex SHA-256 of the written MSIX bytes.
     pub package_hash: String,
 }
 
-/// Inputs required to verify a source MSIX and publish an immutable snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Inputs required to publish an immutable snapshot to a local static directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublishOptions {
     /// Publisher state directory.
     pub state: PathBuf,
@@ -225,14 +456,22 @@ pub struct PublishOptions {
     pub build_id: Option<String>,
     /// Local static hosting directory.
     pub destination: PathBuf,
-    /// Signed source MSIX (or unsigned MSIX when `unsigned_development` is `true`).
-    pub msix: PathBuf,
+    /// Pre-packaged source MSIX; omit to package inline with `name`, `publisher`, and `version`.
+    pub msix: Option<PathBuf>,
+    /// AppX package identity name for single-step inline packaging.
+    pub name: Option<String>,
+    /// AppX publisher distinguished name for single-step inline packaging.
+    pub publisher: Option<String>,
+    /// Four-part AppX package version for single-step inline packaging.
+    pub version: Option<String>,
     /// Permit publishing an unsigned MSIX for development only.
     pub unsigned_development: bool,
-    /// Optional path to `psign-tool`; `PATH` and the .NET global tool directory are searched when omitted.
+    /// Legacy compatibility option; verification uses the bundled psign libraries.
     pub psign_tool: Option<PathBuf>,
     /// Certificates trusted as signature anchors instead of the platform default.
     pub trusted_ca: Vec<PathBuf>,
+    /// Optional built-in code signing configuration.
+    pub signing: Option<SigningOptions>,
 }
 
 /// Local publication result.
@@ -269,15 +508,21 @@ pub struct PublishReport {
 pub struct DoctorReport {
     /// Informational host operating-system description.
     pub operating_system: String,
-    /// Resolved `psign-tool`, if found.
+    /// Legacy compatibility field; always `None` because verification is in-process.
     #[serde(rename = "psignToolPath")]
     pub psign_tool_path: Option<PathBuf>,
+    /// Bundled signature verification library backend.
+    pub signature_verification_backend: String,
+    /// Bundled code signing library backend.
+    pub code_signing_backend: String,
+    /// Whether this host supports signed MSIX publication.
+    #[serde(rename = "signedPublishAvailable")]
+    pub signed_publish: bool,
+    /// Whether built-in in-process code signing is available.
+    pub built_in_signing_available: bool,
     /// Host can generate the native WinGet MSZIP stream.
     #[serde(rename = "nativeMsZipAvailable")]
     pub native_mszip_available: bool,
-    /// Whether this host supports signed MSIX publication.
-    #[serde(skip)]
-    pub signed_publish: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -868,16 +1113,28 @@ pub fn doctor() -> DoctorReport {
     doctor_with_tools(None)
 }
 
-/// Reports publisher capabilities using an optional explicit `psign-tool` path.
+/// Reports publisher capabilities. The legacy tool path is ignored.
 #[must_use]
-pub fn doctor_with_tools(psign_tool_path: Option<&Path>) -> DoctorReport {
-    let psign_tool = psign::find_psign_tool(psign_tool_path);
+pub fn doctor_with_tools(_psign_tool_path: Option<&Path>) -> DoctorReport {
     DoctorReport {
         operating_system: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
-        signed_publish: psign_tool.is_some(),
-        psign_tool_path: psign_tool.map(|path| display_path(&path)),
+        psign_tool_path: None,
+        signature_verification_backend: psign_sign::VERIFICATION_BACKEND_NAME.to_owned(),
+        code_signing_backend: psign_sign::SIGNING_BACKEND_NAME.to_owned(),
+        signed_publish: true,
+        built_in_signing_available: true,
         native_mszip_available: cfg!(windows),
     }
+}
+
+/// Signs an MSIX-family package in-process using the bundled `psign-signing` library.
+///
+/// # Errors
+///
+/// Returns an error for missing/unsafe target paths, non-MSIX extensions, invalid or
+/// conflicting signing options, or signing/self-verification failures.
+pub fn sign_msix(msix: &Path, signing: &SigningOptions) -> Result<SignReport> {
+    psign_sign::sign_file(msix, signing)
 }
 
 /// Verifies a published static source and, unless unsigned-development, its MSIX signature.
@@ -923,6 +1180,11 @@ pub fn package(options: &PackageOptions) -> Result<PackageReport> {
     }
     validate_package_identity(&options.name, &options.publisher)?;
     let package_version = normalize_msix_version(&options.version)?;
+    let active_signing = options.signing.as_ref().filter(|s| s.has_any_configuration());
+    if let Some(signing) = active_signing {
+        psign_sign::validate_msix_extension(&options.msix)?;
+        psign_sign::validate_options(signing)?;
+    }
     let state = fs::canonicalize(&options.state)?;
     let msix_abs = canonicalize_future_path(&options.msix)?;
     if msix_abs.is_dir() {
@@ -1015,7 +1277,6 @@ pub fn package(options: &PackageOptions) -> Result<PackageReport> {
     let mut package_files = appx_assets(&options.name, &options.publisher, &package_version)?;
     package_files.push(("Public/index.db".to_owned(), index_bytes));
     let msix_bytes = msix::write_package(&package_files)?;
-    let package_hash = sha256_hex(&msix_bytes);
 
     let parent = msix_abs.parent().ok_or_else(|| {
         PublisherError::Invalid(format!(
@@ -1029,18 +1290,34 @@ pub fn package(options: &PackageOptions) -> Result<PackageReport> {
         .file_name()
         .ok_or_else(|| PublisherError::Invalid(format!("invalid MSIX output path: {}", options.msix.display())))?
         .to_string_lossy();
-    let temp_msix = parent.join(format!(".{file_name}.{}.tmp", unique_temporary_suffix()));
-    let write_result = (|| -> Result<()> {
+    let suffix = unique_temporary_suffix();
+    let temp_msix = if active_signing.is_some() {
+        psign_sign::sibling_temp_msix_path(parent, &msix_abs, &suffix)
+    } else {
+        parent.join(format!(".{file_name}.{suffix}.tmp"))
+    };
+    let write_result = (|| -> Result<String> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&temp_msix)?;
         file.write_all(&msix_bytes)?;
         file.sync_all()?;
         drop(file);
-        atomic_replace(&temp_msix, &msix_abs)
+        let package_hash = if let Some(signing) = active_signing {
+            let _ = psign_sign::sign_file(&temp_msix, signing)?;
+            psign::verify_package_signature(&temp_msix, &options.publisher)?;
+            sha256_hex(&fs::read(&temp_msix)?)
+        } else {
+            sha256_hex(&msix_bytes)
+        };
+        atomic_replace(&temp_msix, &msix_abs)?;
+        Ok(package_hash)
     })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp_msix);
-        return Err(error);
-    }
+    let package_hash = match write_result {
+        Ok(hash) => hash,
+        Err(error) => {
+            let _ = fs::remove_file(&temp_msix);
+            return Err(error);
+        }
+    };
 
     Ok(PackageReport {
         build_id,
@@ -1082,24 +1359,66 @@ fn publish_with_hooks(
 ) -> Result<PublishReport> {
     reject_reparse_components(&options.state)?;
     reject_reparse_components(&options.destination)?;
-    reject_reparse_components(&options.msix)?;
-    if !options.msix.exists() || options.msix.is_dir() {
-        return Err(PublisherError::Invalid(format!(
-            "source MSIX does not exist: {}",
-            options.msix.display()
-        )));
+
+    let has_inline_identity = options.name.is_some() || options.publisher.is_some() || options.version.is_some();
+    let active_signing = options.signing.as_ref().filter(|s| s.has_any_configuration());
+    if options.msix.is_some() && has_inline_identity {
+        return Err(PublisherError::Invalid(
+            "Do not combine --msix with --name, --publisher, or --version.".to_owned(),
+        ));
     }
+    if options.unsigned_development && active_signing.is_some() {
+        return Err(PublisherError::Invalid(
+            "Do not combine --unsigned-development with signing options.".to_owned(),
+        ));
+    }
+
+    let inline_identity = if options.msix.is_none() {
+        let (Some(name), Some(publisher), Some(version)) = (
+            options.name.as_deref(),
+            options.publisher.as_deref(),
+            options.version.as_deref(),
+        ) else {
+            return Err(PublisherError::Invalid(
+                "Provide --msix, or provide all of --name, --publisher, and --version to package inline.".to_owned(),
+            ));
+        };
+        validate_package_identity(name, publisher)?;
+        let normalized_version = normalize_msix_version(version)?;
+        if !options.unsigned_development && active_signing.is_none() {
+            return Err(PublisherError::Invalid(
+                "Provide signing options (such as --pfx, --cert-sha1, --azure-key-vault-url, or --artifact-signing-*) or pass a pre-signed --msix file."
+                    .to_owned(),
+            ));
+        }
+        Some((name.to_owned(), publisher.to_owned(), normalized_version))
+    } else {
+        None
+    };
+
+    if let Some(signing) = active_signing {
+        psign_sign::validate_options(signing)?;
+    }
+
     let state = fs::canonicalize(&options.state)?;
     let destination_abs = canonicalize_future_path(&options.destination)?;
-    let msix_abs = fs::canonicalize(&options.msix)?;
     ensure_disjoint_roots(&state, &destination_abs)?;
-    ensure_disjoint_roots(&state, &msix_abs)?;
-    ensure_disjoint_roots(&destination_abs, &msix_abs)?;
 
-    let psign_tool = if options.unsigned_development {
-        None
-    } else {
-        Some(psign::require_psign_tool(options.psign_tool.as_deref())?)
+    let msix_abs = match options.msix.as_deref() {
+        Some(msix) => {
+            reject_reparse_components(msix)?;
+            if !msix.exists() || msix.is_dir() {
+                return Err(PublisherError::Invalid(format!(
+                    "source MSIX does not exist: {}",
+                    msix.display()
+                )));
+            }
+            let abs = fs::canonicalize(msix)?;
+            ensure_disjoint_roots(&state, &abs)?;
+            ensure_disjoint_roots(&destination_abs, &abs)?;
+            Some(abs)
+        }
+        None => None,
     };
 
     let connection = open_state(&state, false)?;
@@ -1116,16 +1435,17 @@ fn publish_with_hooks(
     let snapshot_metadata: SnapshotMetadata = serde_json::from_slice(&fs::read(snapshot.join("snapshot.json"))?)?;
     validate_recorded_snapshot(&connection, &snapshot_metadata)?;
     let msix_name = snapshot_metadata.profile.package_file_name();
-    if snapshot_metadata.profile == PublisherProfile::Homebrew
-        && options.msix.file_name().and_then(|name| name.to_str()) != Some(msix_name)
+    if let Some(msix) = options.msix.as_deref()
+        && snapshot_metadata.profile == PublisherProfile::Homebrew
+        && msix.file_name().and_then(|name| name.to_str()) != Some(msix_name)
     {
         return Err(PublisherError::Invalid(
             "Homebrew profile requires the signed package file to be named brew.msix".to_owned(),
         ));
     }
 
-    // Stage `--msix` into private state immediately so all inspection, verification, hashing,
-    // and promotion run against an immutable copy rather than a caller-mutable path.
+    // Stage the package into private state immediately so all packaging, signing, inspection,
+    // verification, hashing, and promotion run against an immutable copy.
     let temporary = state.join(format!(".publish-{build_id}.staging"));
     if temporary.exists() {
         remove_owned_staging(&temporary)?;
@@ -1133,7 +1453,32 @@ fn publish_with_hooks(
     fs::create_dir(&temporary)?;
     let result = (|| -> Result<PublishReport> {
         let staged_msix = temporary.join(msix_name);
-        fs::copy(&msix_abs, &staged_msix)?;
+        if let Some((name, publisher, normalized_version)) = inline_identity {
+            let index_bytes = fs::read(snapshot.join("Public").join("index.db"))?;
+            if sha256_hex(&index_bytes) != snapshot_metadata.index_hash {
+                return Err(PublisherError::Invalid("snapshot index hash mismatch".to_owned()));
+            }
+            let mut package_files = appx_assets(&name, &publisher, &normalized_version)?;
+            package_files.push(("Public/index.db".to_owned(), index_bytes));
+            let msix_bytes = msix::write_package(&package_files)?;
+            fs::write(&staged_msix, msix_bytes)?;
+            if let Some(signing) = active_signing {
+                let _ = psign_sign::sign_file(&staged_msix, signing)?;
+            }
+        } else if let Some(source_msix) = msix_abs.as_deref() {
+            fs::copy(source_msix, &staged_msix)?;
+            if let Some(signing) = active_signing {
+                let pre_sign = parse_source_msix(&staged_msix)?;
+                if pre_sign.has_signature_parts {
+                    return Err(PublisherError::Invalid(
+                        "cannot apply built-in signing to an already signed --msix; omit signing options to publish the pre-signed package"
+                            .to_owned(),
+                    ));
+                }
+                let _ = psign_sign::sign_file(&staged_msix, signing)?;
+            }
+        }
+
         let parsed_msix = parse_source_msix(&staged_msix)?;
         validate_package_identity(&parsed_msix.package_name, &parsed_msix.publisher)?;
         let canonical_version = normalize_msix_version(&parsed_msix.package_version)?;
@@ -1155,9 +1500,8 @@ fn publish_with_hooks(
                         .to_owned(),
                 ));
             }
-        } else if let Some(tool) = psign_tool.as_deref() {
+        } else {
             psign::verify(
-                tool,
                 &staged_msix,
                 &parsed_msix.publisher,
                 &options.trusted_ca,
@@ -1170,7 +1514,9 @@ fn publish_with_hooks(
         fs::create_dir_all(&destination_abs)?;
         let destination = fs::canonicalize(&destination_abs)?;
         ensure_disjoint_roots(&state, &destination)?;
-        ensure_disjoint_roots(&destination, &msix_abs)?;
+        if let Some(source_msix) = msix_abs.as_deref() {
+            ensure_disjoint_roots(&destination, source_msix)?;
+        }
         let marker_path = destination.join(".pinget-publisher.json");
         // An interrupted package swap is completed or rolled back before anything else looks at the marker.
         let prior = finalize_pending_commit(&destination, read_owner_marker(&marker_path)?)?;
@@ -1637,7 +1983,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for ManifestString {
 impl<'de> serde::de::Visitor<'de> for ManifestString {
     type Value = Value;
 
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a string-valued manifest field")
     }
 
@@ -1669,7 +2015,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for ManifestValue {
 impl<'de> serde::de::Visitor<'de> for ManifestValue {
     type Value = Value;
 
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a manifest YAML value")
     }
 
@@ -3613,7 +3959,7 @@ fn verify_destination(destination: &Path) -> Result<VerifyReport> {
 /// `adoptable` lists them with the same hash (the snapshot being published).
 fn verify_destination_with_tool(
     destination: &Path,
-    psign_tool: Option<&Path>,
+    _psign_tool: Option<&Path>,
     trusted_ca: &[PathBuf],
     policy: psign::SignaturePolicy,
     adoptable: &BTreeMap<String, String>,
@@ -3667,8 +4013,7 @@ fn verify_destination_with_tool(
     let package_path = destination.join(&marker.package_file_name);
     verify_msix_contents(&package_path, &marker)?;
     if !marker.unsigned_development {
-        let psign_tool = psign::require_psign_tool(psign_tool)?;
-        psign::verify(&psign_tool, &package_path, &marker.publisher, trusted_ca, policy)?;
+        psign::verify(&package_path, &marker.publisher, trusted_ca, policy)?;
     }
     Ok(VerifyReport {
         valid: true,
@@ -5197,6 +5542,7 @@ mod tests {
             publisher: "CN=Pinget Initial Rollback Test".to_owned(),
             version: "1.0.0.0".to_owned(),
             destination: Some(destination.clone()),
+            signing: None,
         })
         .expect("package unsigned source MSIX");
         assert_eq!(package_report.build_id, build_report.build_id);
@@ -5206,10 +5552,9 @@ mod tests {
             state: state.clone(),
             destination: destination.clone(),
             build_id: Some(build_report.build_id.clone()),
-            msix: staged_msix,
+            msix: Some(staged_msix),
             unsigned_development: true,
-            psign_tool: None,
-            trusted_ca: Vec::new(),
+            ..Default::default()
         };
         let mut reached_after_copy = false;
         let error = publish_with_hooks(
@@ -5499,6 +5844,7 @@ mod tests {
                 publisher: "CN=Pinget Guards".to_owned(),
                 version: "1.0.0.0".to_owned(),
                 destination: Some(destination.clone()),
+                signing: None,
             })
             .expect_err("overlapping msix path must fail");
             assert!(err.to_string().contains("overlap"), "{err}");
@@ -5514,6 +5860,7 @@ mod tests {
                 publisher: "CN=Pinget Guards".to_owned(),
                 version: "1.0.0.0".to_owned(),
                 destination: None,
+                signing: None,
             })
             .is_err()
         );
@@ -5527,6 +5874,7 @@ mod tests {
             publisher: "CN=Pinget Guards".to_owned(),
             version: "01.0.0.0".to_owned(),
             destination: Some(destination.clone()),
+            signing: None,
         })
         .expect("package");
         assert_eq!(pkg_report.package_version, "1.0.0.0");
@@ -5552,10 +5900,9 @@ mod tests {
             state: state.clone(),
             build_id: Some(build_report.build_id.clone()),
             destination: destination.clone(),
-            msix: fake_signed.clone(),
+            msix: Some(fake_signed.clone()),
             unsigned_development: true,
-            psign_tool: None,
-            trusted_ca: Vec::new(),
+            ..Default::default()
         })
         .expect_err("signed MSIX must be rejected in unsigned-development mode");
         assert!(
@@ -5576,10 +5923,9 @@ mod tests {
             state: state.clone(),
             build_id: Some(build_report.build_id.clone()),
             destination: destination.clone(),
-            msix: non_canonical,
+            msix: Some(non_canonical),
             unsigned_development: true,
-            psign_tool: None,
-            trusted_ca: Vec::new(),
+            ..Default::default()
         })
         .expect_err("non-canonical manifest version must fail");
         assert!(
@@ -5593,10 +5939,9 @@ mod tests {
             state: state.clone(),
             build_id: Some(build_report.build_id),
             destination: destination.clone(),
-            msix: staged,
+            msix: Some(staged),
             unsigned_development: true,
-            psign_tool: None,
-            trusted_ca: Vec::new(),
+            ..Default::default()
         })
         .expect("valid unsigned publish");
         fs::copy(&fake_signed, destination.join("source2.msix")).expect("tamper msix");
@@ -5641,6 +5986,7 @@ mod tests {
             publisher: "CN=Pinget Guards".to_owned(),
             version: "1.0.0.0".to_owned(),
             destination: Some(interrupted_dest.clone()),
+            signing: None,
         })
         .expect("package preflight must allow uncommitted initial marker");
         assert_eq!(

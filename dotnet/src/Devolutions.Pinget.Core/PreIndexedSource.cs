@@ -18,8 +18,18 @@ internal static class PreIndexedSource
         return Path.Combine(stateDir, "index.db");
     }
 
+    internal sealed record DownloadedMsix(
+        string Candidate,
+        byte[] Bytes,
+        string? SourceVersion,
+        string? ETag,
+        string? LastModified);
+
     public static string Update(HttpClient client, SourceRecord source, string? appRoot = null, bool identifierKeyed = false)
     {
+        if (source.HasSigningPins)
+            return UpdatePinned(client, source, appRoot, identifierKeyed);
+
         var stateDir = SourceStoreManager.SourceStateDir(source, appRoot, identifierKeyed);
         Directory.CreateDirectory(stateDir);
 
@@ -95,6 +105,245 @@ internal static class PreIndexedSource
 
         throw new InvalidOperationException(
             $"Failed to update preindexed source '{source.Name}': {lastError?.Message}");
+    }
+
+    private static string UpdatePinned(HttpClient client, SourceRecord source, string? appRoot, bool identifierKeyed)
+    {
+        using var tlsClient = HomebrewPreIndexedSource.CreateTlsTrustedClient(client, source.TrustedCa, allowAutoRedirect: true);
+        var effectiveClient = tlsClient ?? client;
+
+        var stateDir = SourceStoreManager.SourceStateDir(source, appRoot, identifierKeyed);
+        Directory.CreateDirectory(stateDir);
+
+        Exception? lastHttpError = null;
+        foreach (var candidate in MsixCandidates)
+        {
+            var url = $"{source.Arg.TrimEnd('/')}/{candidate}";
+            var hasLocalIndex = File.Exists(IndexPath(source, appRoot, identifierKeyed));
+
+            HttpResponseMessage response;
+            try
+            {
+                if (hasLocalIndex && TrySkipUnchangedBySourceVersion(effectiveClient, url, source, candidate, out var detail))
+                    return detail;
+
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                if (hasLocalIndex)
+                    AddConditionalHeaders(request, source);
+
+                response = effectiveClient.Send(request, HttpCompletionOption.ResponseHeadersRead);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                lastHttpError = ex;
+                continue;
+            }
+
+            using (response)
+            {
+                if (response.StatusCode == HttpStatusCode.NotModified && hasLocalIndex)
+                {
+                    UpdateHttpValidators(source, response);
+                    source.LastUpdate = DateTime.UtcNow;
+                    return $"Already up to date from {candidate}";
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    lastHttpError = new InvalidOperationException(
+                        $"candidate {candidate} returned HTTP {(int)response.StatusCode} ({response.StatusCode})");
+                    continue;
+                }
+
+                if (response.Content.Headers.ContentLength is > MsixSignatureVerification.MaximumPackageBytes)
+                    throw new InvalidOperationException($"Source MSIX {candidate} exceeds the 2 GiB size limit.");
+
+                var headerVersion = response.Headers.TryGetValues("x-ms-meta-sourceversion", out var values)
+                    ? values.FirstOrDefault()
+                    : null;
+
+                byte[] bytes;
+                using (var input = response.Content.ReadAsStream())
+                using (var buffer = new MemoryStream())
+                {
+                    MsixSignatureVerification.CopyBounded(input, buffer, MsixSignatureVerification.MaximumPackageBytes, $"Source MSIX {candidate}");
+                    bytes = buffer.ToArray();
+                }
+
+                // Once a candidate returns HTTP 200 OK, never fall back to an unsigned candidate if
+                // signature, pin, or index validation fails.
+                var nonce = Guid.NewGuid().ToString("N");
+                var stagedPackage = Path.Combine(stateDir, $"{candidate}.{nonce}.tmp.msix");
+                var stagedIndex = Path.Combine(stateDir, $"index.{nonce}.tmp");
+                try
+                {
+                    using (var output = new FileStream(stagedPackage, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        output.Write(bytes);
+                        output.Flush(flushToDisk: true);
+                    }
+
+                    var verified = MsixSignatureVerification.VerifySourceMsix(stagedPackage, bytes, source);
+                    using (var output = new FileStream(stagedIndex, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        output.Write(verified.IndexBytes);
+                        output.Flush(flushToDisk: true);
+                    }
+
+                    ValidateSqliteIndex(stagedIndex);
+
+                    var indexPath = IndexPath(source, appRoot, identifierKeyed);
+                    ReplaceIndexFile(stagedIndex, indexPath);
+                    RemoveSqliteSidecars(indexPath);
+                    File.Move(stagedPackage, Path.Combine(stateDir, candidate), overwrite: true);
+                }
+                finally
+                {
+                    TryDelete(stagedPackage);
+                    TryDelete(stagedIndex);
+                }
+
+                source.SourceVersion = headerVersion;
+                UpdateHttpValidators(source, response);
+                source.LastUpdate = DateTime.UtcNow;
+                return $"Updated and verified from {candidate}" + (headerVersion != null ? $" (v{headerVersion})" : "");
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"Failed to update preindexed source '{source.Name}': {lastHttpError?.Message}");
+    }
+
+    internal static DownloadedMsix DownloadCandidateForAutoPin(
+        HttpClient client,
+        string sourceArg,
+        IReadOnlyList<string> trustedCa)
+    {
+        using var tlsClient = HomebrewPreIndexedSource.CreateTlsTrustedClient(client, trustedCa, allowAutoRedirect: true);
+        var effectiveClient = tlsClient ?? client;
+
+        Exception? lastError = null;
+        foreach (var candidate in MsixCandidates)
+        {
+            var url = $"{sourceArg.TrimEnd('/')}/{candidate}";
+            HttpResponseMessage response;
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                response = effectiveClient.Send(request, HttpCompletionOption.ResponseHeadersRead);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                lastError = ex;
+                continue;
+            }
+
+            using (response)
+            {
+                if (!response.IsSuccessStatusCode)
+                {
+                    lastError = new InvalidOperationException(
+                        $"candidate {candidate} returned HTTP {(int)response.StatusCode} ({response.StatusCode})");
+                    continue;
+                }
+
+                if (response.Content.Headers.ContentLength is > MsixSignatureVerification.MaximumPackageBytes)
+                    throw new InvalidOperationException($"Source MSIX {candidate} exceeds the 2 GiB size limit.");
+
+                byte[] bytes;
+                using (var input = response.Content.ReadAsStream())
+                using (var buffer = new MemoryStream())
+                {
+                    MsixSignatureVerification.CopyBounded(input, buffer, MsixSignatureVerification.MaximumPackageBytes, $"Source MSIX {candidate}");
+                    bytes = buffer.ToArray();
+                }
+
+                var headerVersion = response.Headers.TryGetValues("x-ms-meta-sourceversion", out var values)
+                    ? values.FirstOrDefault()
+                    : null;
+                var etag = response.Headers.ETag?.ToString();
+                var lastModified = response.Content.Headers.LastModified?.ToString("R");
+                return new DownloadedMsix(candidate, bytes, headerVersion, etag, lastModified);
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"Failed to download MSIX for auto-pin from '{sourceArg}': {lastError?.Message}");
+    }
+
+    internal static void CommitVerifiedMsix(
+        SourceRecord source,
+        string candidate,
+        byte[] msixBytes,
+        byte[] indexBytes,
+        string? appRoot,
+        bool identifierKeyed)
+    {
+        var stateDir = SourceStoreManager.SourceStateDir(source, appRoot, identifierKeyed);
+        Directory.CreateDirectory(stateDir);
+        var nonce = Guid.NewGuid().ToString("N");
+        var stagedPackage = Path.Combine(stateDir, $"{candidate}.{nonce}.tmp.msix");
+        var stagedIndex = Path.Combine(stateDir, $"index.{nonce}.tmp");
+        try
+        {
+            using (var output = new FileStream(stagedPackage, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(msixBytes);
+                output.Flush(flushToDisk: true);
+            }
+
+            using (var output = new FileStream(stagedIndex, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(indexBytes);
+                output.Flush(flushToDisk: true);
+            }
+
+            ValidateSqliteIndex(stagedIndex);
+
+            var indexPath = IndexPath(source, appRoot, identifierKeyed);
+            ReplaceIndexFile(stagedIndex, indexPath);
+            RemoveSqliteSidecars(indexPath);
+            File.Move(stagedPackage, Path.Combine(stateDir, candidate), overwrite: true);
+        }
+        finally
+        {
+            TryDelete(stagedPackage);
+            TryDelete(stagedIndex);
+        }
+    }
+
+    internal static void ValidateSqliteIndex(string indexPath)
+    {
+        using var connection = new SqliteConnection(
+            new SqliteConnectionStringBuilder
+            {
+                DataSource = indexPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+            }.ToString());
+        connection.Open();
+
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('packages', 'manifest')";
+        var tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var reader = cmd.ExecuteReader())
+        {
+            while (reader.Read())
+                tables.Add(reader.GetString(0));
+        }
+
+        if (tables.Contains("packages"))
+        {
+            _ = SearchV2(connection, new PackageQuery(), SearchSemantics.Many);
+        }
+        else if (tables.Contains("manifest"))
+        {
+            _ = SearchV1(connection, new PackageQuery(), SearchSemantics.Many);
+        }
+        else
+        {
+            throw new InvalidOperationException("Verified MSIX index.db does not contain a WinGet v1 (manifest) or v2 (packages) schema.");
+        }
     }
 
     private const int ReplaceRetryAttempts = 5;

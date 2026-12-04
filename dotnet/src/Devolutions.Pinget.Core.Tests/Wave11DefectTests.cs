@@ -1,11 +1,14 @@
 using System.CommandLine;
 using System.CommandLine.Parsing;
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using Devolutions.Pinget.Cli;
 using Devolutions.Pinget.PowerShell.Engine;
 using Devolutions.Pinget.PowerShell.Engine.PSObjects;
+using Pinget.Publisher;
 using Xunit;
 
 namespace Devolutions.Pinget.Core.Tests;
@@ -331,18 +334,25 @@ public class Wave11DefectTests
     }
 
     [Fact]
-    public void RepositoryPackageAndPublish_CliCommandsEmitExpectedJsonAndRejectRemovedSigningFlags()
+    public void RepositoryPackageAndPublish_CliCommandsEmitExpectedJsonAndSupportBuiltInSigning()
     {
         var outputOption = new Option<string?>("--output");
         var repository = PublisherCommands.Create(outputOption);
         var packageCommand = Assert.Single(repository.Subcommands, c => c.Name == "package");
         var publishCommand = Assert.Single(repository.Subcommands, c => c.Name == "publish");
-        Assert.Equal(
-            ["--build", "--destination", "--msix", "--name", "--publisher", "--state", "--version"],
-            packageCommand.Options.Select(o => $"--{o.Name}").Order(StringComparer.Ordinal).ToArray());
-        Assert.Equal(
-            ["--build", "--destination", "--msix", "--psign-tool", "--state", "--trusted-ca", "--unsigned-development"],
-            publishCommand.Options.Select(o => $"--{o.Name}").Order(StringComparer.Ordinal).ToArray());
+        var signCommand = Assert.Single(repository.Subcommands, c => c.Name == "sign");
+        var packageOptionNames = packageCommand.Options.Select(o => $"--{o.Name}").ToHashSet(StringComparer.Ordinal);
+        var publishOptionNames = publishCommand.Options.Select(o => $"--{o.Name}").ToHashSet(StringComparer.Ordinal);
+        var signOptionNames = signCommand.Options.Select(o => $"--{o.Name}").ToHashSet(StringComparer.Ordinal);
+        foreach (var expected in new[] { "--build", "--destination", "--msix", "--name", "--publisher", "--state", "--version", "--pfx", "--password", "--cert-sha1", "--digest", "--timestamp-url", "--azure-key-vault-url", "--artifact-signing-metadata" })
+            Assert.Contains(expected, packageOptionNames);
+        foreach (var expected in new[] { "--build", "--destination", "--msix", "--name", "--publisher", "--version", "--psign-tool", "--state", "--trusted-ca", "--unsigned-development", "--pfx", "--password", "--cert-sha1", "--digest", "--timestamp-url", "--azure-key-vault-url", "--artifact-signing-metadata" })
+            Assert.Contains(expected, publishOptionNames);
+        foreach (var expected in new[] { "--msix", "--mode", "--pfx", "--password", "--cert-sha1", "--digest", "--additional-certs" })
+            Assert.Contains(expected, signOptionNames);
+        Assert.DoesNotContain("--password-env", publishOptionNames);
+        Assert.DoesNotContain("--password-env", packageOptionNames);
+        Assert.DoesNotContain("--password-env", signOptionNames);
 
         var directory = CreateTempDirectory();
         try
@@ -350,6 +360,7 @@ public class Wave11DefectTests
             var input = Path.Combine(directory, "manifests");
             var state = Path.Combine(directory, "state");
             var destination = Path.Combine(directory, "published");
+            var signedDestination = Path.Combine(directory, "published-signed");
             var msixJsonPath = Path.Combine(directory, "out-json.msix");
             var msixTextPath = Path.Combine(directory, "out-text.msix");
             Directory.CreateDirectory(input);
@@ -421,18 +432,223 @@ public class Wave11DefectTests
             Assert.True(publishDoc.RootElement.GetProperty("valid").GetBoolean());
             Assert.Equal(buildId, publishDoc.RootElement.GetProperty("buildId").GetString());
 
-            var removedPfx = RunCli(
+            // --password-env remains rejected.
+            var rejectedPasswordEnv = RunCli(
                 "repository", "publish",
                 "--state", state,
                 "--destination", destination,
                 "--msix", msixJsonPath,
+                "--password-env", "MY_PASS");
+            Assert.NotEqual(0, rejectedPasswordEnv.ExitCode);
+
+            // --msix cannot be combined with --name/--publisher/--version.
+            var msixAndName = RunCli(
+                "repository", "publish",
+                "--state", state,
+                "--destination", signedDestination,
+                "--msix", msixJsonPath,
+                "--name", "Contoso.Source");
+            Assert.NotEqual(0, msixAndName.ExitCode);
+            Assert.Contains("Do not combine --msix", msixAndName.Stderr);
+
+            // --unsigned-development cannot be combined with signing flags.
+            var unsignedAndPfx = RunCli(
+                "repository", "publish",
+                "--state", state,
+                "--destination", signedDestination,
+                "--msix", msixJsonPath,
+                "--unsigned-development",
                 "--pfx", "cert.pfx");
-            Assert.NotEqual(0, removedPfx.ExitCode);
+            Assert.NotEqual(0, unsignedAndPfx.ExitCode);
+            Assert.Contains("--unsigned-development", unsignedAndPfx.Stderr);
+
+            // Single-step signed repository publish using @sign.rsp and --trusted-ca succeeds and preserves exact JSON keys.
+            const string pfxPassword = "p\"ass@word!";
+            var (pfxPath, certPath) = CreateEphemeralCodeSigningPfx(directory, "CN=Contoso Source", pfxPassword);
+            var rspPath = Path.Combine(directory, "sign.rsp");
+            File.WriteAllText(
+                rspPath,
+                $"--p\n\"{pfxPassword.Replace("\"", "\"\"", StringComparison.Ordinal)}\"\n--fd\nsha256\n",
+                new UTF8Encoding(false));
+
+            var signedPublishRun = RunCli(
+                "repository", "publish",
+                "--state", state,
+                "--destination", signedDestination,
+                "--name", "Contoso.Source",
+                "--publisher", "CN=Contoso Source",
+                "--version", "1.0.0.0",
+                "--pfx", pfxPath,
+                $"@{rspPath}",
+                "--trusted-ca", certPath,
+                "--output", "json");
+            Assert.True(signedPublishRun.ExitCode == 0, $"stdout:\n{signedPublishRun.Stdout}\nstderr:\n{signedPublishRun.Stderr}");
+            using var signedPublishDoc = JsonDocument.Parse(signedPublishRun.Stdout);
+            Assert.Equal(
+                ["valid", "subject", "artifactCount", "buildId"],
+                signedPublishDoc.RootElement.EnumerateObject().Select(p => p.Name).ToArray());
+            Assert.True(signedPublishDoc.RootElement.GetProperty("valid").GetBoolean());
+            Assert.Equal(buildId, signedPublishDoc.RootElement.GetProperty("buildId").GetString());
         }
         finally
         {
             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    [Fact]
+    public void ResponseFileExpander_HandlesEncodingsQuotesEscapesNestingAndScoping()
+    {
+        var directory = CreateTempDirectory();
+        try
+        {
+            var nestedDir = Path.Combine(directory, "nested");
+            Directory.CreateDirectory(nestedDir);
+
+            // Nested response file using UTF-16 LE BOM.
+            var childRsp = Path.Combine(nestedDir, "child.rsp");
+            File.WriteAllText(
+                childRsp,
+                "--fd\r\nsha384\r\n@@literal-at\r\n\"@quoted-literal\"\r\n",
+                new UnicodeEncoding(bigEndian: false, byteOrderMark: true));
+
+            // Root response file using UTF-8 BOM with quoted value containing escaped "" and relative nested @path.
+            var rootRsp = Path.Combine(directory, "root.rsp");
+            File.WriteAllText(
+                rootRsp,
+                "  --p  \n\n\"a\"\"b c\"\n@nested/child.rsp\n",
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+            var expanded = ResponseFileExpander.ExpandIfRepositoryCommand(
+                ["-o", "json", "--ignore-warnings", "repository", "sign", $"@{rootRsp}", "@@top-at"],
+                directory);
+            Assert.Equal(
+                ["-o", "json", "--ignore-warnings", "repository", "sign", "--p", "a\"b c", "--fd", "sha384", "@literal-at", "@quoted-literal", "@top-at"],
+                expanded);
+
+            // UTF-16 BE BOM and UTF-16 LE without BOM fallback.
+            var utf16BeRsp = Path.Combine(directory, "be.rsp");
+            File.WriteAllText(utf16BeRsp, "--fd\nsha512\n", new UnicodeEncoding(bigEndian: true, byteOrderMark: true));
+            Assert.Equal(
+                ["repository", "sign", "--fd", "sha512"],
+                ResponseFileExpander.ExpandIfRepositoryCommand(["repository", "sign", $"@{utf16BeRsp}"], directory));
+
+            var utf16LeNoBomRsp = Path.Combine(directory, "le-nobom.rsp");
+            var utf16LeNoBomBytes = new UnicodeEncoding(bigEndian: false, byteOrderMark: false).GetBytes("--fd\nsha256\n");
+            // Prepend an invalid UTF-8 byte sequence? Actually UTF-16 LE of ASCII has NULs which ARE valid UTF-8,
+            // so test with a non-ASCII char whose UTF-16 LE bytes are invalid UTF-8 (e.g. 'é' = 0xE9 0x00).
+            utf16LeNoBomBytes = new UnicodeEncoding(bigEndian: false, byteOrderMark: false).GetBytes("--p\ncaf\u00e9\n");
+            File.WriteAllBytes(utf16LeNoBomRsp, utf16LeNoBomBytes);
+            Assert.Equal(
+                ["repository", "sign", "--p", "caf\u00e9"],
+                ResponseFileExpander.ExpandIfRepositoryCommand(["repository", "sign", $"@{utf16LeNoBomRsp}"], directory));
+
+            // Non-repository commands are never expanded.
+            string[] nonRepo = ["-o", "json", "search", $"@{rootRsp}", "@@untouched"];
+            Assert.Same(nonRepo, ResponseFileExpander.ExpandIfRepositoryCommand(nonRepo, directory));
+
+            // Missing file fails cleanly.
+            var missingErr = Assert.Throws<PublisherException>(() =>
+                ResponseFileExpander.ExpandIfRepositoryCommand(["repository", "sign", "@does-not-exist.rsp"], directory));
+            Assert.Contains("Response file not found", missingErr.Message);
+
+            // Nesting depth > 8 fails cleanly.
+            var selfLoop = Path.Combine(directory, "loop.rsp");
+            File.WriteAllText(selfLoop, "@loop.rsp\n", new UTF8Encoding(false));
+            var depthErr = Assert.Throws<PublisherException>(() =>
+                ResponseFileExpander.ExpandIfRepositoryCommand(["repository", "sign", $"@{selfLoop}"], directory));
+            Assert.Contains("nesting depth", depthErr.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RepositorySign_CliSupportsPsignToolFlagAliasesAndPositionalOrMsixFlag()
+    {
+        var directory = CreateTempDirectory();
+        try
+        {
+            var input = Path.Combine(directory, "manifests");
+            var state = Path.Combine(directory, "state");
+            var msixPath = Path.Combine(directory, "source2.msix");
+            Directory.CreateDirectory(input);
+            File.WriteAllText(
+                Path.Combine(input, "pkg.yaml"),
+                "PackageIdentifier: Contoso.SignAlias\n"
+                + "PackageVersion: 1.0.0\n"
+                + "PackageLocale: en-US\n"
+                + "Publisher: Contoso\n"
+                + "PackageName: Contoso Sign Alias\n"
+                + "License: MIT\n"
+                + "ShortDescription: Sign alias test\n"
+                + "Installers:\n"
+                + "  - Architecture: x64\n"
+                + "    InstallerType: exe\n"
+                + "    InstallerUrl: https://example.invalid/setup.exe\n"
+                + "    InstallerSha256: 2222222222222222222222222222222222222222222222222222222222222222\n"
+                + "ManifestType: singleton\n"
+                + "ManifestVersion: 1.9.0\n",
+                new UTF8Encoding(false));
+
+            Assert.Equal(0, RunCli("repository", "build", "--state", state, "--input", input).ExitCode);
+            Assert.Equal(0, RunCli(
+                "repository", "package",
+                "--state", state,
+                "--name", "Contoso.Alias",
+                "--publisher", "CN=Contoso Alias",
+                "--version", "1.0.0.0",
+                "--msix", msixPath).ExitCode);
+
+            const string password = "@secret-with-leading-at";
+            var (pfxPath, certPath) = CreateEphemeralCodeSigningPfx(directory, "CN=Contoso Alias", password);
+            var signRun = RunCli(
+                "repository", "sign",
+                msixPath,
+                "--f", pfxPath,
+                "--p", "@" + password, // @@ escape produces literal @secret-with-leading-at
+                "--fd", "sha384",
+                "--ac", certPath,
+                "--output", "json");
+            Assert.True(signRun.ExitCode == 0, $"stdout:\n{signRun.Stdout}\nstderr:\n{signRun.Stderr}");
+            using var signDoc = JsonDocument.Parse(signRun.Stdout);
+            Assert.Equal(msixPath, signDoc.RootElement.GetProperty("msixPath").GetString());
+            Assert.True(signDoc.RootElement.GetProperty("signed").GetBoolean());
+            Assert.Equal("sha384", signDoc.RootElement.GetProperty("digestAlgorithm").GetString());
+            Assert.False(signDoc.RootElement.GetProperty("timestamped").GetBoolean());
+            Assert.Equal("Devolutions.Psign.Signing 0.10.0", signDoc.RootElement.GetProperty("signingBackend").GetString());
+
+            // Both positional and --msix rejected.
+            var bothRun = RunCli("repository", "sign", msixPath, "--msix", msixPath, "--f", pfxPath);
+            Assert.NotEqual(0, bothRun.ExitCode);
+            Assert.Contains("not both", bothRun.Stderr);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static (string PfxPath, string CertPath) CreateEphemeralCodeSigningPfx(
+        string directory,
+        string subject,
+        string password)
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest(subject, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.3") }, false));
+        using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+
+        var pfxPath = Path.Combine(directory, "ephemeral-signer.pfx");
+        var certPath = Path.Combine(directory, "ephemeral-signer.cer");
+        File.WriteAllBytes(pfxPath, cert.Export(X509ContentType.Pfx, password));
+        File.WriteAllBytes(certPath, cert.Export(X509ContentType.Cert));
+        return (pfxPath, certPath);
     }
 }

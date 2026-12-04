@@ -19,6 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Devolutions.Psign.Core" Version="0.10.0" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
     <PackageReference Include="YamlDotNet" Version="17.0.1" />
   </ItemGroup>

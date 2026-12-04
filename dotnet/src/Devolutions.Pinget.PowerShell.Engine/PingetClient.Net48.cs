@@ -68,14 +68,20 @@ public sealed class PingetClient : IDisposable
         bool explicitSource,
         int priority,
         string? publisher = null,
-        IReadOnlyList<string>? trustedCa = null)
+        IReadOnlyList<string>? trustedCa = null,
+        IReadOnlyList<string>? certThumbprints = null,
+        IReadOnlyList<string>? artifactSigningPublisherIds = null,
+        bool autoPin = false)
     {
         if (string.Equals(type, "Pinget.PreIndexed.Homebrew", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(type, "homebrew", StringComparison.OrdinalIgnoreCase) ||
             publisher is not null ||
-            trustedCa is { Count: > 0 })
+            trustedCa is { Count: > 0 } ||
+            certThumbprints is { Count: > 0 } ||
+            artifactSigningPublisherIds is { Count: > 0 } ||
+            autoPin)
         {
-            throw new InvalidOperationException("Pinget Homebrew sources require the native Pinget client and are not available through the Windows COM bridge.");
+            throw new InvalidOperationException("Code signing pinning and Pinget Homebrew sources require the native Pinget client and are not available through the Windows COM bridge.");
         }
 
         _packageManager.AddSource(
@@ -786,6 +792,10 @@ public sealed class PingetClient : IDisposable
             Argument = RequiredString(source, "argument"),
             Type = RequiredString(source, "type"),
             TrustLevel = OptionalString(source, "trustLevel") ?? "None",
+            Publisher = OptionalString(source, "publisher"),
+            TrustedCa = StringArray(source, "trustedCa"),
+            CertThumbprints = StringArray(source, "certThumbprints"),
+            ArtifactSigningPublisherIds = StringArray(source, "artifactSigningPublisherIds"),
             Explicit = source["explicit"]?.GetValue<bool>() ?? false,
             Priority = source["priority"]?.GetValue<int>() ?? 0,
             Identifier = RequiredString(source, "identifier"),

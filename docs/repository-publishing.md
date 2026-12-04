@@ -19,19 +19,26 @@ URLs; the build does not download or execute them.
   sets (version, installer, default locale and optional additional locales).
 - Separate directories for inputs, publisher state and published files.
   Do not put one inside another or use symlinks/reparse points in them.
-- For signed publication, [`psign-tool`](https://github.com/Devolutions/psign)
-  **0.8.2 or later**, a cross-platform Authenticode signer and verifier:
-  `dotnet tool install -g Devolutions.Psign.Tool`. Earlier versions produce
-  MSIX signatures that Windows rejects. `repository doctor` reports whether it
-  was found on `PATH` or in the .NET global tool directory; `--psign-tool`
-  supplies an explicit path for signature verification. The Windows SDK
-  (`makeappx.exe`, `signtool.exe`) is not used: `pinget repository package`
-  writes the unsigned MSIX container itself, you sign it externally with
-  `psign-tool` (or another Authenticode MSIX signer), and `pinget repository
-  publish` verifies and promotes it.
-- A code-signing certificate or cloud signing profile (PFX, Azure Artifact
-  Signing, Azure Key Vault, or HSM), and a publisher distinguished name
-  matching that certificate's subject.
+- Built-in code signing and verification are bundled in-process — no external
+  tool installation is required for portable signing (PFX, portable certificate
+  store, Azure Key Vault, or Azure Artifact Signing) or verification:
+  - C# uses `Devolutions.Psign.Signing` `0.10.0` for signing (in
+    `Devolutions.Pinget.Publisher`) and `Devolutions.Psign.Core` `0.10.0` for
+    verification.
+  - Rust uses `psign-signing` `0.10.0` for signing (in `pinget-publisher`) and
+    `psign-core` `0.10.0` for verification.
+  - `repository doctor` reports both built-in signing and signature
+    verification as available without installing `psign-tool`. The legacy
+    `--psign-tool` option is accepted but ignored.
+- External signing in a separate step remains fully supported via
+  [`psign-tool`](https://github.com/Devolutions/psign) **0.8.2 or later**
+  (`dotnet tool install -g Devolutions.Psign.Tool`) or another Authenticode
+  MSIX signer — for example when signing in an isolated job or using Windows
+  native CryptoAPI (`psign-tool --mode windows sign`) or HSM/PKCS#11. The
+  Windows SDK (`makeappx.exe`, `signtool.exe`) is not used.
+- A code-signing certificate or cloud signing profile (PFX, portable cert
+  store, Azure Artifact Signing, Azure Key Vault, or HSM), and a publisher
+  distinguished name matching that certificate's subject.
 
 Build, package, verify, status, diff and publish run on Windows, macOS and
 Linux. Windows uses the native Windows Compression API for MSZIP output;
@@ -89,6 +96,54 @@ with `snapshot.json`, `Public\index.db` and hosted files under
 `feed\manifests` and `feed\packages`. Use `--build <buildId>` with `package`,
 `publish` or state verification to select a snapshot other than the latest.
 
+You can package, sign and publish either **in one built-in step** (no external
+`psign-tool` required) or **with a separate external signing step** (for
+isolated signing jobs, HSM/PKCS#11, or Windows native CryptoAPI). All built-in
+signing options, aliases, environment variables (`PSIGN_TOOL_MODE`,
+`PSIGN_CERT_STORE`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
+`AZURE_CLIENT_SECRET`, `AZURE_FEDERATED_TOKEN_FILE`,
+`AZURE_MANAGED_IDENTITY_CLIENT_ID`, `PSIGN_CODESIGNING_IMDS_ENDPOINT`), and
+`@response.rsp` response files match `psign-tool sign`.
+
+### Option 1: Built-in single-step signing and publishing (no `psign-tool` needed)
+
+Pass `--name`, `--publisher`, `--version` and your `psign-tool`-compatible
+signing options directly to `pinget repository publish` (without `--msix`):
+
+```powershell
+# Azure Artifact Signing (managed identity, workload identity, or service principal)
+pinget repository publish --state .\publisher-state --destination .\public `
+    --name Pinget.InternalSource --publisher 'CN=Example Source Publisher' --version 1.0.0.0 `
+    --artifact-signing-endpoint https://wus2.codesigning.azure.net `
+    --artifact-signing-account-name <account> `
+    --artifact-signing-profile-name <profile> `
+    --artifact-signing-managed-identity `
+    --digest sha256 `
+    --timestamp-url http://timestamp.acs.microsoft.com --timestamp-digest sha256
+
+# Azure Key Vault (flags or AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET)
+pinget repository publish --state .\publisher-state --destination .\public `
+    --name Pinget.InternalSource --publisher 'CN=Example Source Publisher' --version 1.0.0.0 `
+    --azure-key-vault-url https://<vault>.vault.azure.net `
+    --azure-key-vault-certificate <cert-name> `
+    --azure-key-vault-managed-identity `
+    --digest sha256 `
+    --timestamp-url <tsa-url> --timestamp-digest sha256
+
+# Local/CI PFX via a private @response.rsp file so the password stays off the command line
+pinget repository publish --state .\publisher-state --destination .\public `
+    --name Pinget.InternalSource --publisher 'CN=Example Source Publisher' --version 1.0.0.0 `
+    @.\secrets\sign.rsp
+```
+
+You can also pass the same signing options to `pinget repository package` to
+emit a signed MSIX directly, or run `pinget repository sign [options] <file>`
+as a standalone in-process equivalent to `psign-tool sign`, or pass an unsigned
+`--msix` together with signing options to `pinget repository publish` (the
+staged copy is signed without modifying the input `--msix`).
+
+### Option 2: Separate external signing step (`psign-tool` or another signer)
+
 First, emit an unsigned `source2.msix` outside both `--state` and
 `--destination`. Passing `--destination` to `package` pre-validates destination
 ownership and version ordering before you invoke an external signer:
@@ -103,9 +158,7 @@ The source package version is an explicit **four-component MSIX version**,
 separate from any application version. Keep the source identity and publisher
 stable, and increase the source version on each changed publication.
 
-Next, sign `.\staged\source2.msix` directly with `psign-tool` (Pinget never
-handles signing keys, PFX passwords or cloud credentials). Choose the signing
-backend appropriate for your environment:
+Next, sign `.\staged\source2.msix` externally with `psign-tool`:
 
 ```powershell
 # Option A: Azure Artifact Signing (managed identity, workload identity, or service principal)
@@ -140,19 +193,22 @@ pinget repository publish --state .\publisher-state --destination .\public `
 pinget repository verify --destination .\public
 ```
 
-For local format development only, skip the signing step and pass
-`--unsigned-development` to `publish` (`publish` rejects signed packages when
-`--unsigned-development` is set). This is not a production trust configuration.
-The publisher does not install certificates, configure WinGet source trust or
-change the caller's sources.
+For local format development only, skip signing and pass
+`--unsigned-development` to `publish` (with either `--msix` or
+`--name`/`--publisher`/`--version`; `publish` rejects signed packages and
+signing options when `--unsigned-development` is set). This is not a production
+trust configuration. The publisher does not install certificates, configure
+WinGet source trust or change the caller's sources.
 
 Before promoting `source2.msix`, `publish` stages a private copy of `--msix`,
 verifies that `Public/index.db` matches the snapshot, validates the canonical
 `AppxManifest.xml` identity and version, and (unless `--unsigned-development`
-is passed) runs read-only `psign-tool` checks on the package digests, signer
+is passed) runs read-only psign library checks on the package digests, signer
 certificate subject (`Identity/@Publisher`), Code Signing usage and root trust.
 On Windows the root must be trusted by the machine, like `signtool verify /pa`;
-on Linux and macOS psign's Microsoft AuthRoot anchors are used. For a private
+on Linux and macOS the operating-system CA roots are used with psign's portable
+chain policy (not Windows Authenticode policy). Pinget does not bootstrap trust
+by downloading an unauthenticated AuthRoot list. For a private
 or self-signed root, pass its certificate with `--trusted-ca` (repeatable) to
 `publish` and `verify --destination`.
 
@@ -226,6 +282,41 @@ winget source update --name InternalApps
 winget search --source InternalApps
 winget show --id Example.App --exact --source InternalApps
 ```
+
+### Pinning static source code-signing certificates in Pinget
+
+Pinget static MSIX sources (`Microsoft.PreIndexed.Package` and
+`Pinget.PreIndexed.Homebrew`) support pinning the MSIX code-signing identity
+either by **certificate thumbprint** (SHA-256 or SHA-1) or by **Azure Artifact
+Signing publisher ID** (durable across 72-hour Artifact Signing certificate
+rotations). You can also auto-pin on `source add`:
+
+```powershell
+# Automatically download, trust-verify, and pin the source MSIX signer
+# (pins the Azure Artifact Signing publisher ID when present, otherwise leaf SHA-256 thumbprint)
+pinget source add InternalApps https://packages.example.com/apps --auto-pin
+
+# Pin explicitly by Azure Artifact Signing publisher ID (Public Trust uses embedded Microsoft Identity Verification Root CA 2020 + timestamp)
+pinget source add InternalApps https://packages.example.com/apps `
+    --artifact-signing-publisher-id 285218949.549339218.252840042.443064405
+
+# Pin explicitly by leaf certificate SHA-256 (or SHA-1) thumbprint (repeatable for rotation)
+pinget source add InternalApps https://packages.example.com/apps `
+    --cert-thumbprint 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+# Private CA / isolated test feed: supply --trusted-ca for both HTTPS TLS and MSIX signing chain
+pinget source add InternalApps https://packages.example.com/apps `
+    --trusted-ca .\root-ca.cer --auto-pin
+
+# Update or clear signing pins on an existing source (clears cached ETag/LastModified/SourceVersion)
+pinget source edit --name InternalApps --auto-pin
+pinget source edit --name InternalApps --clear-signing-pins
+```
+
+In PowerShell, `Add-PingetSource` exposes `-CertThumbprint`,
+`-ArtifactSigningPublisherId`, `-AutoPin`, `-Publisher`, and `-TrustedCa`, and
+`Get-PingetSource` reports `CertThumbprints` and `ArtifactSigningPublisherIds`.
+`pinget source export` includes configured pin fields on pinned sources.
 
 The publishing commands never run these client commands automatically.
 Hosting authentication and endpoint credentials are the host/client's concern:

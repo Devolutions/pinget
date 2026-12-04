@@ -985,6 +985,7 @@ fn publish_rejects_identity_change_and_untracked_artifact_without_mutation() {
         publisher: "CN=Pinget Publisher Conformance Test".to_owned(),
         version: "1.0.0.0".to_owned(),
         destination: Some(destination.clone()),
+        signing: None,
     })
     .expect_err("package --destination preflight must reject owned identity changes before signing");
     assert!(
@@ -1002,10 +1003,11 @@ fn publish_rejects_identity_change_and_untracked_artifact_without_mutation() {
         publisher: "CN=Pinget Publisher Conformance Test".to_owned(),
         version: "1.0.0.0".to_owned(),
         destination: None,
+        signing: None,
     })
     .expect("packaging without --destination should succeed");
     let mut changed_identity = unsigned_publish_options(&state, &destination, "1.0.0.0", &first_build.build_id);
-    changed_identity.msix = changed_msix;
+    changed_identity.msix = Some(changed_msix);
     let identity_error = publish(&changed_identity).expect_err("owned package identity must remain stable");
     assert!(
         identity_error.to_string().contains("different package identity"),
@@ -1077,15 +1079,11 @@ fn publish_failed_packaging_tool_does_not_publish_or_record_build() {
         state: state.clone(),
     })
     .expect("fixture should build before packaging");
-    let where_tool = PathBuf::from(std::env::var_os("WINDIR").expect("Windows system root"))
-        .join("System32")
-        .join("where.exe");
-    assert!(where_tool.is_file(), "where.exe should be available on Windows");
     let mut options = unsigned_publish_options(&state, &destination, "1.0.0.0", &build_report.build_id);
     options.unsigned_development = false;
-    options.psign_tool = Some(where_tool);
+    options.psign_tool = Some(temp.path.join("missing-psign-tool"));
 
-    let error = publish(&options).expect_err("the controlled failing verification tool must fail");
+    let error = publish(&options).expect_err("unsigned package must fail signature verification");
 
     assert!(
         error.to_string().contains("failed"),
@@ -1486,16 +1484,16 @@ fn unsigned_publish_options(state: &Path, destination: &Path, version: &str, bui
         publisher: "CN=Pinget Publisher Conformance Test".to_owned(),
         version: version.to_owned(),
         destination: None,
+        signing: None,
     })
     .expect("unsigned test MSIX should package");
     PublishOptions {
         state: state.to_path_buf(),
         build_id: Some(build_id.to_owned()),
         destination: destination.to_path_buf(),
-        msix,
+        msix: Some(msix),
         unsigned_development: true,
-        psign_tool: None,
-        trusted_ca: Vec::new(),
+        ..Default::default()
     }
 }
 

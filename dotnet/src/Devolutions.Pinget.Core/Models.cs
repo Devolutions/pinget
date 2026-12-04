@@ -41,7 +41,46 @@ public record SourceRecord
     public string? LastModified { get; set; }
     public string? Publisher { get; set; }
     public List<string> TrustedCa { get; set; } = [];
+    public List<string> CertThumbprints { get; set; } = [];
+    public List<string> ArtifactSigningPublisherIds { get; set; } = [];
+
+    [JsonIgnore]
+    public bool HasSigningPins =>
+        CertThumbprints.Count > 0 ||
+        ArtifactSigningPublisherIds.Count > 0 ||
+        !string.IsNullOrWhiteSpace(Publisher) ||
+        TrustedCa.Count > 0;
 }
+
+public enum SourceSigningPinKind
+{
+    CertificateSha256,
+    ArtifactSigningPublisherId,
+}
+
+public sealed record SourceSigningPinOptions
+{
+    public IReadOnlyList<string> CertThumbprints { get; init; } = [];
+    public IReadOnlyList<string> ArtifactSigningPublisherIds { get; init; } = [];
+    public string? Publisher { get; init; }
+    public IReadOnlyList<string> TrustedCa { get; init; } = [];
+    public bool AutoPin { get; init; }
+
+    internal bool HasAnyOption =>
+        AutoPin ||
+        CertThumbprints.Count > 0 ||
+        ArtifactSigningPublisherIds.Count > 0 ||
+        !string.IsNullOrWhiteSpace(Publisher) ||
+        TrustedCa.Count > 0;
+}
+
+public sealed record SourceAutoPinResult(
+    SourceSigningPinKind PinKind,
+    string PinValue,
+    string SignerSubject,
+    string SignerSha256Thumbprint,
+    string SignerSha1Thumbprint,
+    string? ArtifactSigningPublisherId);
 
 /// <summary>
 /// Library-hosting options for the Pinget core API.

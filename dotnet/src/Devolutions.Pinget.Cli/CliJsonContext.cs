@@ -12,7 +12,9 @@ internal sealed record SourceExportEntry(
     bool Explicit,
     int Priority,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Publisher = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<string>? TrustedCa = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<string>? TrustedCa = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<string>? CertThumbprints = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<string>? ArtifactSigningPublisherIds = null);
 
 internal sealed record SourceExportPayload(List<SourceExportEntry> Sources);
 

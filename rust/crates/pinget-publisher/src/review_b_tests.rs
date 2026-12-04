@@ -62,16 +62,16 @@ fn options(state: &Path, destination: &Path, build_id: &str, version: &str) -> P
         publisher: "CN=Pinget Review B Test".to_owned(),
         version: version.to_owned(),
         destination: None,
+        signing: None,
     })
     .expect("package");
     PublishOptions {
         state: state.to_path_buf(),
         destination: destination.to_path_buf(),
         build_id: Some(build_id.to_owned()),
-        msix,
+        msix: Some(msix),
         unsigned_development: true,
-        psign_tool: None,
-        trusted_ca: Vec::new(),
+        ..Default::default()
     }
 }
 

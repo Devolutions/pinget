@@ -237,28 +237,9 @@ fn r12_1_superseded_signature_check_ignores_certificate_validity() {
 const SIGNER: &str = "CN=Pinget Signer, O=\"Example, Inc.\"";
 const EXPIRED_CERTIFICATE: &str = "MIIBbTCCAROgAwIBAgIIWdNsT75jefAwCgYIKoZIzj0EAwIwMDEWMBQGA1UEChMNRXhhbXBsZSwgSW5jLjEWMBQGA1UEAxMNUGluZ2V0IFNpZ25lcjAeFw0wMDAxMDEwMDAwMDBaFw0wMTAxMDEwMDAwMDBaMDAxFjAUBgNVBAoTDUV4YW1wbGUsIEluYy4xFjAUBgNVBAMTDVBpbmdldCBTaWduZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARRKZtwV+hYyLwxUZn5XEnvBH/hwn57hHWYcaIyVw3eq0cMwi2MknSjL3sK6siSDerWZawJUSaLKRNaBwznveAyoxcwFTATBgNVHSUEDDAKBggrBgEFBQcDAzAKBggqhkjOPQQDAgNIADBFAiBY4yzGE/tbmppuHreYTvBHR/EdQcMr503haoE/pAwSWwIhAJUuSdHf5t+k4Mrw2IC88vy8UnTdNjZ1CGmsNo1GsR5U";
 
-/// Writes a fake `psign-tool` that logs every response file and reports `EXPIRED_CERTIFICATE` as signer.
-#[cfg(windows)]
-fn fake_psign_tool(root: &Path) -> (PathBuf, PathBuf) {
-    let tool = root.join("fake-psign-tool.cmd");
-    let log = root.join("psign.log");
-    fs::write(
-        &tool,
-        format!(
-            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset \"RSP=%~1\"\r\ntype \"%RSP:~1%\" >> \"{}\"\r\n\
-             echo {{\"signers\":[{{\"signer_certificate_der_base64\":\"{EXPIRED_CERTIFICATE}\"}}]}}\r\nexit /b 0\r\n",
-            log.display()
-        ),
-    )
-    .expect("fake tool");
-    (tool, log)
-}
-
-#[cfg(windows)]
 #[test]
-fn r12_1_prior_package_with_expired_certificate_is_verified_without_validity_or_trust() {
+fn r12_1_invalid_signature_is_rejected_even_when_superseded() {
     let root = wave12_directory("r12-1");
-    let (tool, log) = fake_psign_tool(&root);
     let package = root.join("source2.msix");
     let mut writer = zip::ZipWriter::new(File::create(&package).expect("package"));
     writer
@@ -267,34 +248,15 @@ fn r12_1_prior_package_with_expired_certificate_is_verified_without_validity_or_
     writer.write_all(b"PKCX").expect("signature bytes");
     writer.finish().expect("zip");
 
-    psign::verify(&tool, &package, SIGNER, &[], psign::SignaturePolicy::Superseded)
-        .expect("a superseded package only needs digests and signer");
-    let calls = fs::read_to_string(&log).expect("log");
-    assert!(
-        calls.contains("verify-msix") && calls.contains("inspect-pkcs7"),
-        "{calls}"
-    );
-    assert!(
-        !calls.contains("--policy") && !calls.contains("trust-verify-msix"),
-        "{calls}"
-    );
-
-    psign::verify(&tool, &package, SIGNER, &[], psign::SignaturePolicy::Published)
-        .expect("published packages leave validity to the timestamp-aware trust check");
-    assert!(fs::read_to_string(&log).expect("log").contains("--policy"));
-
-    let error = psign::verify(&tool, &package, SIGNER, &[], psign::SignaturePolicy::NewlySigned)
-        .expect_err("a newly signed package needs a currently valid certificate");
-    assert!(error.to_string().contains("not currently valid"), "{error}");
-    let error = psign::verify(
-        &tool,
-        &package,
-        "CN=Someone Else",
-        &[],
+    for policy in [
+        psign::SignaturePolicy::NewlySigned,
+        psign::SignaturePolicy::Published,
         psign::SignaturePolicy::Superseded,
-    )
-    .expect_err("the signer subject is still checked");
-    assert!(error.to_string().contains("does not match"), "{error}");
+    ] {
+        let error =
+            psign::verify(&package, SIGNER, &[], policy).expect_err("no policy may accept a malformed signature");
+        assert!(error.to_string().contains("signature verification failed"), "{error}");
+    }
     fs::remove_dir_all(root).expect("cleanup");
 }
 
@@ -328,16 +290,16 @@ fn options(state: &Path, destination: &Path, build_id: &str, version: &str) -> P
         publisher: "CN=Pinget Wave12 Test".to_owned(),
         version: version.to_owned(),
         destination: None,
+        signing: None,
     })
     .expect("package");
     PublishOptions {
         state: state.to_path_buf(),
         destination: destination.to_path_buf(),
         build_id: Some(build_id.to_owned()),
-        msix,
+        msix: Some(msix),
         unsigned_development: true,
-        psign_tool: None,
-        trusted_ca: Vec::new(),
+        ..Default::default()
     }
 }
 

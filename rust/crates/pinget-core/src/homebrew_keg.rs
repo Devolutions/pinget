@@ -917,10 +917,7 @@ fn link_target(path: &Path) -> Result<Option<String>> {
 fn set_link(root: &Path, path: &Path, target: &str) -> Result<()> {
     // Stage the link privately so an interruption never leaves temporary entries in bin/opt.
     let temporary = root.join(".staging").join(format!("{}.link", unique()));
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, &temporary)?;
-    #[cfg(not(unix))]
-    bail!("Native bottle installation requires Linux or macOS");
+    homebrew_bottle::create_symlink(Path::new(target), &temporary)?;
     let result = fs::rename(&temporary, path);
     remove_link_if_present(&temporary)?;
     result.map_err(Into::into)

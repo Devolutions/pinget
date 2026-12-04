@@ -169,6 +169,8 @@ fn rest_source(arg: String) -> SourceRecord {
         last_modified: None,
         publisher: None,
         trusted_ca: Vec::new(),
+        cert_thumbprints: Vec::new(),
+        artifact_signing_publisher_ids: Vec::new(),
     }
 }
 
