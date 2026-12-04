@@ -559,6 +559,9 @@ struct UpgradeArgs {
     include_pinned: bool,
     #[arg(long = "ignore-security-hash")]
     ignore_security_hash: bool,
+    /// Mirror HTTPS GitHub release asset downloads using this URL prefix.
+    #[arg(long = "github-mirror", value_name = "URL")]
+    github_mirror: Option<String>,
     #[arg(long = "dependency-source")]
     dependency_source: Option<String>,
     #[arg(long = "accept-package-agreements")]
@@ -614,6 +617,9 @@ struct DownloadArgs {
     download_directory: Option<String>,
     #[arg(long = "ignore-security-hash")]
     ignore_security_hash: bool,
+    /// Mirror HTTPS GitHub release asset downloads using this URL prefix.
+    #[arg(long = "github-mirror", value_name = "URL")]
+    github_mirror: Option<String>,
     #[arg(long = "accept-package-agreements")]
     accept_package_agreements: bool,
 }
@@ -805,6 +811,9 @@ struct InstallArgs {
     uninstall_previous: bool,
     #[arg(long = "ignore-security-hash")]
     ignore_security_hash: bool,
+    /// Mirror HTTPS GitHub release asset downloads using this URL prefix.
+    #[arg(long = "github-mirror", value_name = "URL")]
+    github_mirror: Option<String>,
     #[arg(long = "dependency-source")]
     dependency_source: Option<String>,
     #[arg(long = "no-upgrade")]
@@ -1171,6 +1180,7 @@ fn run() -> Result<()> {
                             rename: None,
                             uninstall_previous: false,
                             ignore_security_hash: args.ignore_security_hash,
+                            github_mirror: args.github_mirror.clone(),
                             dependency_source: args.dependency_source.clone(),
                             no_upgrade: false,
                         }) {
@@ -1369,6 +1379,7 @@ fn run() -> Result<()> {
             let mut request = InstallRequest::new(args.query.into());
             request.manifest_path = args.manifest;
             request.ignore_security_hash = args.ignore_security_hash;
+            request.github_mirror = args.github_mirror;
             request.accept_package_agreements = args.accept_package_agreements;
             do_download(&mut repository, &request, args.download_directory.as_deref())?;
         }
@@ -1503,6 +1514,7 @@ fn run() -> Result<()> {
                 rename: args.rename,
                 uninstall_previous: args.uninstall_previous,
                 ignore_security_hash: args.ignore_security_hash,
+                github_mirror: args.github_mirror,
                 dependency_source: args.dependency_source,
                 no_upgrade: args.no_upgrade,
             })?;
