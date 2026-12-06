@@ -46,6 +46,171 @@ fn args(installer_type: &str, request: &InstallRequest, installer: &Installer) -
     installer_direct_msi_arguments(installer_type, request, &manifest(), Path::new("setup.bin"), installer)
 }
 
+#[test]
+fn override_parameters_preserve_raw_quotes_and_whitespace() {
+    let installer = installer_with_switches(InstallerSwitches {
+        silent: Some("/manifest".to_owned()),
+        custom: Some("/ignored".to_owned()),
+        ..InstallerSwitches::default()
+    });
+    let path = Path::new(r"C:\packages with spaces\setup.msi");
+    for value in [
+        r#"/quiet INSTALLDIR="C:\Program Files\My App""#,
+        r#"/VERYSILENT /DIR="C:\Program Files\My App""#,
+        r#"/S /PASSWORD="" /X"#,
+        r#"/COMMENT="say \"hi\"" /S"#,
+        "  /S\t /X  ",
+        "",
+    ] {
+        let mut request = request(InstallerMode::Silent);
+        request.override_args = Some(value.to_owned());
+        request.custom = Some("/also-ignored".to_owned());
+        assert_eq!(
+            installer_shell_execute_arguments("exe", &request, &manifest(), path, &installer),
+            value,
+            "override {value:?}"
+        );
+        for installer_type in ["msi", "wix"] {
+            assert_eq!(
+                installer_shell_execute_arguments(installer_type, &request, &manifest(), path, &installer),
+                format!(r#"/i "C:\packages with spaces\setup.msi" {value}"#),
+                "{installer_type} override {value:?}"
+            );
+        }
+        assert!(!should_run_msi_direct(&request, &installer));
+    }
+}
+
+#[test]
+fn manifest_parameters_preserve_fragments_and_template_quotes() {
+    let installer = installer_with_switches(InstallerSwitches {
+        silent: Some(r#"/COMMENT="say \"hi\""  /S"#.to_owned()),
+        log: Some(r#"/log "<LOGPATH>""#.to_owned()),
+        custom: Some(r#"/PASSWORD="" /CUSTOM"#.to_owned()),
+        upgrade: Some("/UPGRADE".to_owned()),
+        install_location: Some(r#"/DIR="<INSTALLPATH>""#.to_owned()),
+        ..InstallerSwitches::default()
+    });
+    let mut request = request(InstallerMode::Silent);
+    request.log_path = Some(PathBuf::from(r"C:\logs with spaces\setup.log"));
+    request.install_location = Some(r"C:\Program Files\My App".to_owned());
+    request.custom = Some(r#"/USER="a b""#.to_owned());
+    assert_eq!(
+        installer_shell_execute_arguments("exe", &request, &manifest(), Path::new("setup.exe"), &installer),
+        r#"/COMMENT="say \"hi\""  /S /log "C:\logs with spaces\setup.log" /PASSWORD="" /CUSTOM /USER="a b" /UPGRADE /DIR="C:\Program Files\My App""#
+    );
+    assert!(!should_run_msi_direct(&request, &installer));
+
+    let nsis = Installer::default();
+    request.custom = None;
+    request.log_path = None;
+    assert_eq!(
+        installer_shell_execute_arguments("nullsoft", &request, &manifest(), Path::new("setup.exe"), &nsis),
+        r"/S /D=C:\Program Files\My App"
+    );
+    let quoted_nsis = installer_with_switches(InstallerSwitches {
+        install_location: Some(r#"/D="<INSTALLPATH>""#.to_owned()),
+        ..InstallerSwitches::default()
+    });
+    assert_eq!(
+        installer_shell_execute_arguments("nullsoft", &request, &manifest(), Path::new("setup.exe"), &quoted_nsis),
+        r#"/S /D="C:\Program Files\My App""#
+    );
+}
+
+#[test]
+fn supplied_msi_switches_bypass_direct_parser() {
+    let request = request(InstallerMode::Silent);
+    assert!(should_run_msi_direct(&request, &Installer::default()));
+    let mut override_request = request.clone();
+    override_request.override_args = Some("/quiet".to_owned());
+    assert!(!should_run_msi_direct(&override_request, &Installer::default()));
+    for switches in [
+        InstallerSwitches {
+            silent: Some("/quiet".to_owned()),
+            ..InstallerSwitches::default()
+        },
+        InstallerSwitches {
+            custom: Some(r#"COMMENT="say \"hi\"""#.to_owned()),
+            ..InstallerSwitches::default()
+        },
+        InstallerSwitches {
+            log: Some(r#"/log "<LOGPATH>""#.to_owned()),
+            ..InstallerSwitches::default()
+        },
+        InstallerSwitches {
+            install_location: Some(r#"INSTALLDIR="<INSTALLPATH>""#.to_owned()),
+            ..InstallerSwitches::default()
+        },
+        InstallerSwitches {
+            upgrade: Some("/UPGRADE".to_owned()),
+            ..InstallerSwitches::default()
+        },
+    ] {
+        assert!(!should_run_msi_direct(&request, &installer_with_switches(switches)));
+    }
+    let mut custom_request = request;
+    custom_request.custom = Some("COMMENT=\"hi\"".to_owned());
+    assert!(!should_run_msi_direct(&custom_request, &Installer::default()));
+}
+
+#[cfg(windows)]
+#[test]
+fn raw_command_line_probe() {
+    let Some(output_path) = std::env::args().find_map(|arg| arg.strip_prefix("/PINGET_RAW_OUTPUT=").map(str::to_owned))
+    else {
+        return;
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCommandLineW() -> *const u16;
+    }
+    // SAFETY: GetCommandLineW has no preconditions and returns a live, nul-terminated buffer.
+    let pointer = unsafe { GetCommandLineW() };
+    let mut length = 0;
+    // SAFETY: The buffer remains live, and iteration stops at its terminating nul.
+    while unsafe { *pointer.wrapping_add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: length counts the initialized UTF-16 elements in the live command-line buffer.
+    let units = unsafe { std::slice::from_raw_parts(pointer, length) };
+    let command_line = String::from_utf16(units).expect("valid command-line UTF-16");
+    fs::write(output_path, command_line).expect("write raw command line");
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_execute_delivers_verbatim_installer_command_line() {
+    let directory = temp_dir("raw-command-line");
+    let output = directory.join("command line.txt");
+    let executable = std::env::current_exe().expect("test executable");
+    for value in [
+        r#"/quiet INSTALLDIR="C:\Program Files\My App""#,
+        r#"/VERYSILENT /DIR="C:\Program Files\My App""#,
+        r#"/S /PASSWORD="" /X"#,
+        r#"/COMMENT="say \"hi\""  /S"#,
+    ] {
+        let mut request = request(InstallerMode::Silent);
+        request.override_args = Some(format!(
+            "--exact wave13_tests::raw_command_line_probe /PINGET_RAW_OUTPUT={} {value}",
+            quote_windows_argument(&output.display().to_string())
+        ));
+        let parameters =
+            installer_shell_execute_arguments("exe", &request, &manifest(), &executable, &Installer::default());
+        assert_eq!(
+            shell_execute_installer(&executable, &parameters, false).expect("launch probe"),
+            0
+        );
+        let received = fs::read_to_string(&output).expect("read child's GetCommandLineW");
+        assert!(
+            received.ends_with(&format!(" {parameters}")),
+            "received {received:?}, expected parameters {parameters:?}"
+        );
+        fs::remove_file(&output).expect("remove probe output");
+    }
+    fs::remove_dir(&directory).expect("remove probe directory");
+}
+
 #[cfg(windows)]
 fn list_match(name: &str, id: &str, local_id: &str) -> ListMatch {
     ListMatch {

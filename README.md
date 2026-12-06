@@ -47,6 +47,13 @@ The C# implementation also ships the **`Devolutions.Pinget.Client` PowerShell 7 
 
 ## Pinget CLI
 
+On Windows, `--override` replaces installer switches and is passed verbatim:
+Pinget does not move or remove quotes or escape sequences. MSI/WiX installs
+retain `/i <package>` before the override. Manifest `InstallerSwitches` and
+`--custom` are also raw command-line fragments; template values are substituted
+without re-quoting. Supplied MSI switches use `msiexec` rather than the direct
+MSI API so their original command line is preserved.
+
 The prebuilt `pinget` CLI published in [GitHub Releases](https://github.com/Devolutions/pinget/releases) is the Rust build. Download the archive for your platform, extract it, and put the `pinget` executable on your `PATH`.
 
 ```powershell

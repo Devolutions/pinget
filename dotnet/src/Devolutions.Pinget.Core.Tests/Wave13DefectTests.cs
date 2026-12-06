@@ -24,6 +24,72 @@ public class Wave13DefectTests
     private static List<string> Args(string installerType, InstallRequest request, Installer installer) =>
         InstallerDispatch.BuildArguments(installerType, request, SimpleManifest(), installer, "setup.bin", includeMsiInstallTarget: false);
 
+    [Theory]
+    [InlineData(@"/quiet INSTALLDIR=""C:\Program Files\My App""")]
+    [InlineData(@"/VERYSILENT /DIR=""C:\Program Files\My App""")]
+    [InlineData("""/S /PASSWORD="" /X""")]
+    [InlineData("""/COMMENT="say \"hi\"" /S""")]
+    [InlineData("  /S\t /X  ")]
+    [InlineData("")]
+    public void OverrideParameters_PreserveRawQuotesAndWhitespace(string value)
+    {
+        var installer = new Installer { Switches = new InstallerSwitches { Silent = "/manifest", Custom = "/ignored" } };
+        var request = Request(InstallerMode.Silent) with { Override = value, Custom = "/also-ignored" };
+        const string path = @"C:\packages with spaces\setup.msi";
+        Assert.Equal(value, InstallerDispatch.BuildParameters("exe", request, SimpleManifest(), installer, path));
+        foreach (var type in new[] { "msi", "wix" })
+            Assert.Equal($"/i \"{path}\" {value}", InstallerDispatch.BuildParameters(type, request, SimpleManifest(), installer, path));
+        Assert.False(InstallerDispatch.ShouldRunMsiDirect(request, installer));
+    }
+
+    [Fact]
+    public void ManifestParameters_PreserveFragmentsAndTemplateQuotes()
+    {
+        var installer = new Installer
+        {
+            Switches = new InstallerSwitches
+            {
+                Silent = """/COMMENT="say \"hi\""  /S""",
+                Log = @"/log ""<LOGPATH>""",
+                Custom = """/PASSWORD="" /CUSTOM""",
+                Upgrade = "/UPGRADE",
+                InstallLocation = @"/DIR=""<INSTALLPATH>""",
+            },
+        };
+        var request = Request(InstallerMode.Silent, @"C:\Program Files\My App") with
+        {
+            LogPath = @"C:\logs with spaces\setup.log",
+            Custom = @"/USER=""a b""",
+        };
+        Assert.Equal(
+            @"/COMMENT=""say \""hi\""""  /S /log ""C:\logs with spaces\setup.log"" /PASSWORD="""" /CUSTOM /USER=""a b"" /UPGRADE /DIR=""C:\Program Files\My App""",
+            InstallerDispatch.BuildParameters("exe", request, SimpleManifest(), installer, "setup.exe"));
+        Assert.False(InstallerDispatch.ShouldRunMsiDirect(request, installer));
+        Assert.Equal(@"/S /D=C:\Program Files\My App",
+            InstallerDispatch.BuildParameters("nullsoft", request with { LogPath = null, Custom = null }, SimpleManifest(), new Installer(), "setup.exe"));
+        Assert.Equal(@"/S /D=""C:\Program Files\My App""",
+            InstallerDispatch.BuildParameters("nullsoft", request with { LogPath = null, Custom = null }, SimpleManifest(),
+                new Installer { Switches = new InstallerSwitches { InstallLocation = @"/D=""<INSTALLPATH>""" } }, "setup.exe"));
+    }
+
+    [Fact]
+    public void SuppliedMsiSwitches_BypassDirectParser()
+    {
+        var request = Request(InstallerMode.Silent);
+        Assert.True(InstallerDispatch.ShouldRunMsiDirect(request, new Installer()));
+        Assert.False(InstallerDispatch.ShouldRunMsiDirect(request with { Override = "/quiet" }, new Installer()));
+        foreach (var switches in new[]
+        {
+            new InstallerSwitches { Silent = "/quiet" },
+            new InstallerSwitches { Custom = @"COMMENT=""say \""hi\""""" },
+            new InstallerSwitches { Log = @"/log ""<LOGPATH>""" },
+            new InstallerSwitches { InstallLocation = @"INSTALLDIR=""<INSTALLPATH>""" },
+            new InstallerSwitches { Upgrade = "/UPGRADE" },
+        })
+            Assert.False(InstallerDispatch.ShouldRunMsiDirect(request, new Installer { Switches = switches }));
+        Assert.False(InstallerDispatch.ShouldRunMsiDirect(request with { Custom = @"COMMENT=""hi""" }, new Installer()));
+    }
+
     private static ListMatch Match(string name, string id, string localId) => new()
     {
         Name = name,

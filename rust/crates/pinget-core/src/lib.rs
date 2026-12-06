@@ -13973,9 +13973,25 @@ fn install_nested_archive_installer(
     result
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn should_run_msi_direct(request: &InstallRequest, installer: &Installer) -> bool {
-    request.mode == InstallerMode::Silent && !should_elevate_msi_shell_execute(installer)
+    // The direct MSI parser needs individual arguments. Supplied command-line fragments
+    // must instead reach msiexec verbatim, including their installer-specific quoting.
+    request.mode == InstallerMode::Silent
+        && !should_elevate_msi_shell_execute(installer)
+        && request.override_args.is_none()
+        && request.custom.is_none()
+        && [
+            &installer.switches.silent,
+            &installer.switches.silent_with_progress,
+            &installer.switches.interactive,
+            &installer.switches.custom,
+            &installer.switches.log,
+            &installer.switches.install_location,
+            &installer.switches.upgrade,
+        ]
+        .iter()
+        .all(|value| value.as_deref().is_none_or(|value| value.trim().is_empty()))
 }
 
 #[cfg(windows)]
@@ -14004,7 +14020,7 @@ fn run_msstore_installer(request: &InstallRequest, manifest: &Manifest, installe
 
     let powershell = system_tool_path(WINDOWS_POWERSHELL_EXE)?;
     if is_machine {
-        return shell_execute_installer(&powershell, &args, true);
+        return shell_execute_installer(&powershell, &join_windows_arguments(&args), true);
     }
 
     let mut cmd = Command::new(&powershell);
@@ -14172,7 +14188,7 @@ fn build_msstore_install_script(product_id: &str, is_machine: bool, is_silent: b
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn should_elevate_msi_shell_execute(installer: &Installer) -> bool {
     installer
         .scope
@@ -14181,7 +14197,7 @@ fn should_elevate_msi_shell_execute(installer: &Installer) -> bool {
 }
 
 #[cfg(windows)]
-fn shell_execute_installer(installer_path: &Path, args: &[String], run_as: bool) -> Result<i32> {
+fn shell_execute_installer(installer_path: &Path, parameters: &str, run_as: bool) -> Result<i32> {
     use std::ffi::OsStr;
 
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, WAIT_OBJECT_0};
@@ -14190,7 +14206,7 @@ fn shell_execute_installer(installer_path: &Path, args: &[String], run_as: bool)
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW;
 
     let file = wide_null(installer_path.as_os_str());
-    let parameters = wide_null(OsStr::new(&join_windows_arguments(args)));
+    let parameters = wide_null(OsStr::new(parameters));
     let verb = run_as.then(|| wide_null(OsStr::new("runas")));
 
     // SAFETY: SHELLEXECUTEINFOW is a plain Win32 data structure; zero initialization
@@ -14536,8 +14552,8 @@ fn installer_shell_execute_arguments(
     _manifest: &Manifest,
     installer_path: &Path,
     installer: &Installer,
-) -> Vec<String> {
-    installer_command_arguments_with_options(installer_type, request, installer_path, installer, true)
+) -> String {
+    installer_argument_parts(installer_type, request, installer_path, installer, true, true).join(" ")
 }
 
 #[cfg(any(windows, test))]
@@ -14548,16 +14564,49 @@ fn installer_command_arguments_with_options(
     installer: &Installer,
     include_msi_install_target: bool,
 ) -> Vec<String> {
+    installer_argument_parts(
+        installer_type,
+        request,
+        installer_path,
+        installer,
+        include_msi_install_target,
+        false,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn installer_argument_parts(
+    installer_type: &str,
+    request: &InstallRequest,
+    installer_path: &Path,
+    installer: &Installer,
+    include_msi_install_target: bool,
+    verbatim_switches: bool,
+) -> Vec<String> {
     let mut args = Vec::new();
+    let append = if verbatim_switches {
+        append_raw_switches
+    } else {
+        append_switches
+    };
     // `--override` replaces the installer switches, never the msiexec target: without
     // `/i <package>`, msiexec has nothing to install (WinGet always keeps it).
     if include_msi_install_target && matches!(installer_type, "msi" | "wix") {
         args.push("/i".to_owned());
-        args.push(installer_path.display().to_string());
+        let path = installer_path.display().to_string();
+        args.push(if verbatim_switches {
+            quote_windows_argument(&path)
+        } else {
+            path
+        });
     }
 
     if let Some(override_args) = request.override_args.as_deref() {
-        args.extend(split_installer_switches(override_args));
+        if verbatim_switches {
+            args.push(override_args.to_owned());
+        } else {
+            args.extend(split_installer_switches(override_args));
+        }
         return args;
     }
 
@@ -14582,13 +14631,13 @@ fn installer_command_arguments_with_options(
     };
 
     if let Some(value) = requested {
-        args.extend(split_installer_switches(&value));
+        append(&mut args, Some(value));
     } else {
         let defaults = default_installer_arguments(installer_type, request.mode);
         if defaults.is_empty()
             && let Some(value) = other
         {
-            args.extend(split_installer_switches(&value));
+            append(&mut args, Some(value));
         } else {
             args.extend(defaults);
         }
@@ -14596,7 +14645,7 @@ fn installer_command_arguments_with_options(
 
     let log_path = request.log_path.as_ref().map(|path| path.display().to_string());
     let install_path = request.install_location.as_deref();
-    append_switches(
+    append(
         &mut args,
         resolve_template_switch(
             installer.switches.log.as_deref(),
@@ -14605,15 +14654,20 @@ fn installer_command_arguments_with_options(
             install_path,
         ),
     );
-    append_switches(&mut args, installer.switches.custom.clone());
-    append_switches(&mut args, request.custom.clone());
+    append(&mut args, installer.switches.custom.clone());
+    append(&mut args, request.custom.clone());
     // WinGet appends `Upgrade` after the custom switches when updating an existing installation;
     // the install flow clears it for a fresh install.
-    append_switches(&mut args, installer.switches.upgrade.clone());
+    append(&mut args, installer.switches.upgrade.clone());
     // Like WinGet, the InstallLocation switch is only added when `--location` is supplied, even
     // when the manifest's switch has no `<INSTALLPATH>` token.
     if install_path.is_some_and(|path| !path.trim().is_empty()) {
-        append_install_location_switch(
+        let append_location = if verbatim_switches {
+            append_raw_switches
+        } else {
+            append_install_location_switch
+        };
+        append_location(
             &mut args,
             resolve_template_switch(
                 installer.switches.install_location.as_deref(),
@@ -14784,6 +14838,13 @@ fn append_install_location_switch(args: &mut Vec<String>, value: Option<String>)
 fn append_switches(args: &mut Vec<String>, value: Option<String>) {
     if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
         args.extend(split_installer_switches(&value));
+    }
+}
+
+#[cfg(any(windows, test))]
+fn append_raw_switches(args: &mut Vec<String>, value: Option<String>) {
+    if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+        args.push(value);
     }
 }
 
@@ -19949,15 +20010,7 @@ Installers:
                 Path::new(r"C:\temp\node.msi"),
                 &installer
             ),
-            vec![
-                "/i".to_owned(),
-                r"C:\temp\node.msi".to_owned(),
-                "/quiet".to_owned(),
-                "/norestart".to_owned(),
-                "/log".to_owned(),
-                r"C:\temp\node.log".to_owned(),
-                r"INSTALLDIR=C:\Program Files\nodejs".to_owned(),
-            ]
+            r#"/i C:\temp\node.msi /quiet /norestart /log "C:\temp\node.log" INSTALLDIR="C:\Program Files\nodejs""#
         );
     }
 
@@ -20368,7 +20421,8 @@ Installers:
         let args = vec!["/c".to_owned(), launcher_script.to_string_lossy().into_owned()];
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let result = shell_execute_installer(Path::new(&command_interpreter), &args, false);
+            let result =
+                shell_execute_installer(Path::new(&command_interpreter), &join_windows_arguments(&args), false);
             let _ = sender.send(result);
         });
 
