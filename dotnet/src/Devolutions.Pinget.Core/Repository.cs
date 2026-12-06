@@ -4641,32 +4641,65 @@ public class Repository : IDisposable
     /// ProductCodes while the live install actually belongs to
     /// `OpenJS.NodeJS.22` via its UpgradeCode), the upgrade-side match
     /// represents the user's package family — the one winget uses.
+    /// Shared identifiers require a unique normalized DisplayName match;
+    /// unresolved ties are left for the normalized name/publisher fallback.
     /// </summary>
+    internal static (long Rowid, string MatchedBy)? LookupIdentityMatchV2ForTesting(
+        Microsoft.Data.Sqlite.SqliteConnection conn, InstalledPackage pkg)
+        => LookupIdentityMatchV2(conn, pkg);
+
     private static (long Rowid, string MatchedBy)? LookupIdentityMatchV2(
         Microsoft.Data.Sqlite.SqliteConnection conn, InstalledPackage pkg)
     {
         foreach (var pfn in pkg.PackageFamilyNames)
         {
-            var rowid = QueryOptionalLong(conn,
-                "SELECT package FROM pfns2 WHERE pfn = @v LIMIT 1",
-                pfn.ToLowerInvariant());
+            var rowid = LookupIdentityCandidateV2(conn,
+                "SELECT DISTINCT p.rowid, p.name FROM pfns2 c JOIN packages p ON p.rowid = c.package WHERE c.pfn = @v",
+                pfn, pkg.Name);
             if (rowid is long r) return (r, "PackageFamilyName");
         }
         foreach (var code in pkg.UpgradeCodes)
         {
-            var rowid = QueryOptionalLong(conn,
-                "SELECT package FROM upgradecodes2 WHERE upgradecode = @v LIMIT 1",
-                code.ToLowerInvariant());
+            var rowid = LookupIdentityCandidateV2(conn,
+                "SELECT DISTINCT p.rowid, p.name FROM upgradecodes2 c JOIN packages p ON p.rowid = c.package WHERE c.upgradecode = @v",
+                code, pkg.Name);
             if (rowid is long r) return (r, "UpgradeCode");
         }
         foreach (var code in pkg.ProductCodes)
         {
-            var rowid = QueryOptionalLong(conn,
-                "SELECT package FROM productcodes2 WHERE productcode = @v LIMIT 1",
-                code.ToLowerInvariant());
+            var rowid = LookupIdentityCandidateV2(conn,
+                "SELECT DISTINCT p.rowid, p.name FROM productcodes2 c JOIN packages p ON p.rowid = c.package WHERE c.productcode = @v",
+                code, pkg.Name);
             if (rowid is long r) return (r, "ProductCode");
         }
         return null;
+    }
+
+    private static long? LookupIdentityCandidateV2(
+        Microsoft.Data.Sqlite.SqliteConnection conn, string sql, string value, string installedName)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("@v", value.ToLowerInvariant());
+        using var reader = cmd.ExecuteReader();
+        var candidates = new List<(long Rowid, string Name)>();
+        while (reader.Read())
+            candidates.Add((reader.GetInt64(0), reader.GetString(1)));
+        if (candidates.Count == 1) return candidates[0].Rowid;
+        if (candidates.Count == 0) return null;
+
+        // Historical identifiers can belong to several channels. Only a unique
+        // normalized DisplayName match can safely break that tie.
+        var normalizedName = NameNormalization.NormalizeName(installedName).Name;
+        if (normalizedName.Length == 0) return null;
+        long? match = null;
+        foreach (var candidate in candidates)
+        {
+            if (NameNormalization.NormalizeName(candidate.Name).Name != normalizedName) continue;
+            if (match is not null) return null;
+            match = candidate.Rowid;
+        }
+        return match;
     }
 
     private static long? QueryOptionalLong(Microsoft.Data.Sqlite.SqliteConnection conn, string sql, string value)
