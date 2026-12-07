@@ -278,10 +278,20 @@ function Get-DotnetRequiredReleaseType {
     'patch'
 }
 
-cargo semver-checks --version *> $null
+$semverChecksVersionOutput = cargo semver-checks --version 2>$null
 if ($LASTEXITCODE -ne 0) {
     throw 'cargo-semver-checks is not installed. Install it with: cargo install cargo-semver-checks --locked'
 }
+
+# Older cargo-semver-checks releases miss newer lints, so require the latest crates.io release.
+$installedSemverChecks = [version](([string]$semverChecksVersionOutput -split '\s+')[-1])
+$latestSemverChecks = [version](Invoke-RestMethod -Uri 'https://crates.io/api/v1/crates/cargo-semver-checks' -Headers @{
+        'User-Agent' = 'Devolutions-pinget-release (https://github.com/Devolutions/pinget)'
+    }).crate.max_stable_version
+if ($installedSemverChecks -lt $latestSemverChecks) {
+    throw "cargo-semver-checks $installedSemverChecks is outdated; the latest release is $latestSemverChecks. Update it with: cargo install cargo-semver-checks --locked"
+}
+Write-Host "Using cargo-semver-checks $installedSemverChecks (latest: $latestSemverChecks)."
 
 $releaseTags = @(Get-ReleaseTags)
 $target = if ($Suggest) { $null } else { ConvertTo-SemVer $Version }

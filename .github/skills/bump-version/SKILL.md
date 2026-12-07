@@ -10,7 +10,7 @@ All Pinget packages share one version. Never edit version numbers by hand; `scri
 ## Steps
 
 1. Make sure release tags are present: `git fetch --tags`.
-2. Make sure `cargo semver-checks --version` works (otherwise run `cargo install cargo-semver-checks --locked`) and that the .NET SDK is installed.
+2. Make sure the latest `cargo-semver-checks` release is installed (`cargo install cargo-semver-checks --locked` installs or updates it; `check-semver.ps1` fails on an outdated version) and that the .NET SDK is installed.
 3. Pick the version.
    - If the user gave one, use it.
    - Otherwise run `pwsh ./scripts/check-semver.ps1 -Suggest` and use the suggested version. If the user asked for a specific kind of bump (major, minor, patch), apply it to the previous release under Cargo SemVer (for `0.y.z`, a breaking bump is `0.(y+1).0`) and use the larger of that and the suggestion.
