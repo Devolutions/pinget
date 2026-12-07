@@ -456,7 +456,8 @@ the repository commands. The .NET library targets .NET 8 and .NET 10.
 The Rust publisher depends on the matching core's normalization APIs. When
 publishing crates, release the updated `pinget-core` before
 `pinget-publisher`; building a packaged publisher against an older registry
-core with the same version will not find those new APIs. The release-plz
-workspace configuration publishes dependencies first. Use
-`scripts\Set-PingetVersion.ps1` to keep package versions and dependency
-requirements synchronized.
+core with the same version will not find those new APIs. The release workflow
+publishes both crates in one `cargo publish` invocation, which orders
+dependencies first. Use `scripts\Set-PingetVersion.ps1` to keep package
+versions and dependency requirements synchronized; see
+`.github\skills\bump-version\SKILL.md`.

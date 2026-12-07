@@ -76,3 +76,7 @@ When adding new files or build instructions, prefer layouts that will still make
 - keep Pinget docs close to the subtree
 - keep any upstream reference clone under `winget-cli\` at the Pinget root only
 - avoid coupling to unrelated `winget-cli` infrastructure unless there is no practical alternative
+
+## Versioning
+
+Version bumps go only through `pwsh ./scripts/Set-PingetVersion.ps1 -Version <version>`, which enforces semantic versioning for the published Rust crates (`cargo-semver-checks`) and the managed NuGet libraries (.NET SDK package validation) against the previous `vX.Y.Z` release via `scripts/check-semver.ps1`. Follow `.github/skills/bump-version/SKILL.md`. Do not use release-plz.
