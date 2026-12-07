@@ -206,3 +206,36 @@ fn reset_source_by_name_takes_precedence_over_all() {
         "resetting the named 'winget' source must not reset every other source"
     );
 }
+
+#[test]
+fn add_source_json_and_list_sources_round_trip_signing_pins() {
+    let object = TestObject::new();
+    let thumb = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let request = bstr(&format!(
+        r#"{{"name":"Pinned","argument":"https://packages.example.test/cache","type":"Microsoft.PreIndexed.Package","trustLevel":"Trusted","explicit":true,"priority":7,"publisher":"CN=Devolutions","certThumbprints":["sha256:{thumb}"],"artifactSigningPublisherIds":["1.2.3.4"]}}"#
+    ));
+    // SAFETY: raw is a live object and request is a valid BSTR.
+    let hr = unsafe { package_manager_add_source_json(object.raw, request) };
+    // SAFETY: request was allocated above.
+    unsafe { SysFreeString(request) };
+    assert_eq!(hr, S_OK, "AddSourceJson failed: {}", object.last_error());
+
+    let mut value: BSTR = ptr::null_mut();
+    // SAFETY: raw is a live object and value is writable storage for one BSTR.
+    let hr = unsafe { package_manager_list_sources_json(object.raw, &raw mut value) };
+    assert_eq!(hr, S_OK);
+    let sources: JsonValue = serde_json::from_str(&take_bstr(value)).expect("source JSON");
+    let pinned = sources
+        .as_array()
+        .expect("source array")
+        .iter()
+        .find(|source| source["name"] == "Pinned")
+        .expect("Pinned source");
+
+    assert_eq!(pinned["publisher"], "CN=Devolutions");
+    assert_eq!(pinned["certThumbprints"], json!([thumb]));
+    assert_eq!(pinned["artifactSigningPublisherIds"], json!(["1.2.3.4"]));
+    assert_eq!(pinned["trustedCa"], json!([]));
+    assert_eq!(pinned["explicit"], json!(true));
+    assert_eq!(pinned["priority"], json!(7));
+}

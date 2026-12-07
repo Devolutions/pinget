@@ -35,13 +35,33 @@ internal static class HashtableConverter
         null => null,
         JsonObject obj => ToHashtable(obj),
         JsonArray array => new ArrayList(array.Select(ToPowerShellValue).ToList()),
-        JsonValue scalar => scalar.TryGetValue<bool>(out var boolValue) ? boolValue
-            : scalar.TryGetValue<long>(out var longValue) ? longValue
-            : scalar.TryGetValue<double>(out var doubleValue) ? doubleValue
-            : scalar.TryGetValue<string>(out var stringValue) ? stringValue
-            : scalar.ToJsonString(),
+        JsonValue scalar => ToPowerShellScalar(scalar),
         _ => value.ToJsonString(),
     };
+
+    private static object? ToPowerShellScalar(JsonValue scalar)
+    {
+        if (scalar.TryGetValue<bool>(out var boolValue))
+            return boolValue;
+        if (scalar.TryGetValue<long>(out var longValue))
+            return longValue;
+        if (scalar.TryGetValue<int>(out var intValue))
+            return (long)intValue;
+        if (scalar.TryGetValue<short>(out var shortValue))
+            return (long)shortValue;
+        if (scalar.TryGetValue<byte>(out var byteValue))
+            return (long)byteValue;
+        if (scalar.TryGetValue<double>(out var doubleValue))
+            return doubleValue;
+        if (scalar.TryGetValue<float>(out var floatValue))
+            return (double)floatValue;
+        if (scalar.TryGetValue<decimal>(out var decimalValue))
+            return (double)decimalValue;
+        if (scalar.TryGetValue<string>(out var stringValue))
+            return stringValue;
+
+        return scalar.ToJsonString();
+    }
 
     private static JsonNode? ToJsonNode(object? value) => value switch
     {

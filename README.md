@@ -43,7 +43,7 @@ path. Both native clients have installed and executed the real jq/oniguruma
 chain from signed static feeds on Linux x64 and macOS x64/arm64; the
 compatibility document records remaining gates and unsupported behavior.
 
-The C# implementation also ships the **`Devolutions.Pinget.Client` PowerShell 7 module** that mirrors the upstream `Microsoft.WinGet.Client` cmdlet family with renamed `Pinget` nouns, backed by `Devolutions.Pinget.Core`.
+Pinget also ships the **`Devolutions.Pinget.Client` PowerShell module**, which mirrors the upstream `Microsoft.WinGet.Client` cmdlet family with renamed `Pinget` nouns.
 
 ## Pinget CLI
 
@@ -137,7 +137,16 @@ Install-PSResource -Name Devolutions.Pinget.Client -Repository PSGallery
 Install-Module -Name Devolutions.Pinget.Client -Scope CurrentUser
 ```
 
-The module requires PowerShell 7.4 or later and exposes WinGet-style cmdlets with `Pinget` nouns instead of `WinGet` nouns. It is implemented over `Devolutions.Pinget.Core`.
+The same module package supports both editions; no separate compatibility build is needed:
+
+- **Windows PowerShell 5.1** on x64 or ARM64, with .NET Framework 4.8 or later. The module uses the bundled native Rust backend and does not require PowerShell 7. A 32-bit PowerShell process is not supported.
+- **PowerShell 7.4 or later** uses the managed `Devolutions.Pinget.Core` backend.
+
+For deployment without PowerShell Gallery access, download the `Devolutions.Pinget.Client.<version>.zip` asset from the [GitHub release](https://github.com/Devolutions/pinget/releases), extract it, and import the manifest from the extracted folder. Keep the entire module folder intact so the appropriate backend can load:
+
+```powershell
+Import-Module .\Devolutions.Pinget.Client\Devolutions.Pinget.Client.psd1
+```
 
 ```powershell
 Import-Module Devolutions.Pinget.Client

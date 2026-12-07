@@ -51,6 +51,13 @@ namespace Devolutions.Pinget.ComInterop
             ThrowIfFailed(native, hr);
         }
 
+        public void AddSourceJson(string requestJson)
+        {
+            var native = GetNative();
+            var hr = native.AddSourceJson(requestJson);
+            ThrowIfFailed(native, hr);
+        }
+
         public void RemoveSource(string name)
         {
             var native = GetNative();

@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$ModulePath,
-    [string]$SourceArgument = 'https://api.winget.pro/4259fd23-6fcd-46bf-9287-be8833cfbdd5'
+    [string]$SourceArgument = 'https://api.winget.pro/4259fd23-6fcd-46bf-9287-be8833cfbdd5',
+    [string[]]$Tag = @()
 )
 
 try
@@ -66,13 +67,14 @@ $config = New-PesterConfiguration
 $config.Run.Path = $PSScriptRoot
 $config.Run.PassThru = $true
 $config.Output.Verbosity = 'Detailed'
+$config.Filter.Tag = $Tag
 $config.Run.Container = New-PesterContainer -Path (Join-Path $PSScriptRoot 'Pinget.PowerShell.Tests.ps1') -Data @{
     ModulePath = (Resolve-Path $ModulePath).Path
     SourceArgument = $SourceArgument
 }
 
 $result = Invoke-Pester -Configuration $config
-if ($result.FailedCount -gt 0)
+if ($result.Result -ne 'Passed' -or $result.PassedCount -eq 0)
 {
     exit 1
 }

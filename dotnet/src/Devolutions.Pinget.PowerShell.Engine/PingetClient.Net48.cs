@@ -1,5 +1,7 @@
 #if NET48
 using System.Collections;
+using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Devolutions.Pinget.ComInterop;
@@ -26,7 +28,7 @@ public sealed class PingetClient : IDisposable
         var library = NativePingetComLibrary.LoadFromDefaultLocation();
         try
         {
-            return new PingetClient(library, library.CreatePackageManager());
+            return new PingetClient(library, InvokeNative(library.CreatePackageManager));
         }
         catch
         {
@@ -41,11 +43,11 @@ public sealed class PingetClient : IDisposable
         _library.Dispose();
     }
 
-    public string GetVersion() => _packageManager.GetVersion();
+    public string GetVersion() => InvokeNative(_packageManager.GetVersion);
 
     public CollectionResult<PSSourceResult> GetSources(string? name = null)
     {
-        var sourceArray = JsonNode.Parse(_packageManager.ListSourcesJson()) as JsonArray
+        var sourceArray = JsonNode.Parse(InvokeNative(_packageManager.ListSourcesJson)) as JsonArray
             ?? throw new InvalidOperationException("The native Pinget COM bridge returned invalid source data.");
 
         var sources = sourceArray
@@ -73,30 +75,38 @@ public sealed class PingetClient : IDisposable
         IReadOnlyList<string>? artifactSigningPublisherIds = null,
         bool autoPin = false)
     {
-        if (string.Equals(type, "Pinget.PreIndexed.Homebrew", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(type, "homebrew", StringComparison.OrdinalIgnoreCase) ||
-            publisher is not null ||
-            trustedCa is { Count: > 0 } ||
-            certThumbprints is { Count: > 0 } ||
-            artifactSigningPublisherIds is { Count: > 0 } ||
-            autoPin)
+        var isHomebrew = string.Equals(type, "Pinget.PreIndexed.Homebrew", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(type, "homebrew", StringComparison.OrdinalIgnoreCase);
+        if (isHomebrew)
         {
-            throw new InvalidOperationException("Code signing pinning and Pinget Homebrew sources require the native Pinget client and are not available through the Windows COM bridge.");
+            if (string.IsNullOrWhiteSpace(publisher) && !autoPin)
+                throw new InvalidOperationException("-Publisher or -AutoPin is required for Pinget Homebrew sources.");
+            if (trustLevel != PSSourceTrustLevel.Default || explicitSource || priority != 0)
+                throw new InvalidOperationException("-TrustLevel, -Explicit, and -Priority are not supported for Pinget Homebrew sources.");
         }
 
-        _packageManager.AddSource(
-            name,
-            argument,
+        var request = new JsonObject
+        {
+            ["name"] = name,
+            ["argument"] = argument,
             // Like WinGet, an omitted source type means Microsoft.PreIndexed.Package.
-            string.IsNullOrWhiteSpace(type) ? "Microsoft.PreIndexed.Package" : type,
-            trustLevel == PSSourceTrustLevel.Default ? "None" : trustLevel.ToString(),
-            explicitSource,
-            priority);
+            ["type"] = string.IsNullOrWhiteSpace(type) ? "Microsoft.PreIndexed.Package" : type,
+            ["trustLevel"] = trustLevel == PSSourceTrustLevel.Default ? "None" : trustLevel.ToString(),
+            ["explicit"] = explicitSource,
+            ["priority"] = priority,
+            ["autoPin"] = autoPin,
+        };
+        SetIfNotNull(request, "publisher", Normalize(publisher));
+        SetStringArrayIfAny(request, "trustedCa", trustedCa);
+        SetStringArrayIfAny(request, "certThumbprints", certThumbprints);
+        SetStringArrayIfAny(request, "artifactSigningPublisherIds", artifactSigningPublisherIds);
+
+        InvokeNative(() => _packageManager.AddSourceJson(ToJsonString(request)));
     }
 
-    public void RemoveSource(string name) => _packageManager.RemoveSource(name);
+    public void RemoveSource(string name) => InvokeNative(() => _packageManager.RemoveSource(name));
 
-    public void ResetSource(string? name, bool all) => _packageManager.ResetSource(name, all);
+    public void ResetSource(string? name, bool all) => InvokeNative(() => _packageManager.ResetSource(name, all));
 
     public CollectionResult<PSFoundCatalogPackage> FindPackages(
         string? id,
@@ -109,7 +119,7 @@ public sealed class PingetClient : IDisposable
         uint count,
         PSPackageFieldMatchOption matchOption)
     {
-        var response = RequiredObject(_packageManager.SearchJson(ToJsonString(BuildPackageQuery(id, name, moniker, source, query, tag, command, count, matchOption))));
+        var response = RequiredObject(InvokeNative(() => _packageManager.SearchJson(ToJsonString(BuildPackageQuery(id, name, moniker, source, query, tag, command, count, matchOption)))));
         var items = RequiredArray(response, "Matches")
             .OfType<JsonObject>()
             .Select(match => new PSFoundCatalogPackage(
@@ -137,7 +147,7 @@ public sealed class PingetClient : IDisposable
         uint count,
         PSPackageFieldMatchOption matchOption)
     {
-        var response = RequiredObject(_packageManager.ListJson(ToJsonString(BuildListQuery(id, name, moniker, source, query, tag, command, count, matchOption))));
+        var response = RequiredObject(InvokeNative(() => _packageManager.ListJson(ToJsonString(BuildListQuery(id, name, moniker, source, query, tag, command, count, matchOption)))));
         var items = RequiredArray(response, "Matches")
             .OfType<JsonObject>()
             .Select(match => new PSInstalledCatalogPackage(
@@ -180,7 +190,7 @@ public sealed class PingetClient : IDisposable
         var warnings = new List<string>();
         AddDownloadCompatibilityWarnings(warnings, skipDependencies, skipMicrosoftStoreLicense);
         var queryObject = BuildTargetQuery(inputObject, id, name, moniker, source, query, matchOption);
-        SetIfNotNull(queryObject, "version", version ?? GetCatalogVersion(inputObject));
+        SetIfNotNull(queryObject, "version", Normalize(version) ?? GetCatalogVersion(inputObject));
         SetIfNotNull(queryObject, "locale", locale);
         SetIfNotNull(queryObject, "installer_architecture", architecture == PSProcessorArchitecture.Default ? null : architecture.ToString());
         SetIfNotNull(queryObject, "installer_type", installerType == PSPackageInstallerType.Default ? null : installerType.ToString());
@@ -200,7 +210,7 @@ public sealed class PingetClient : IDisposable
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads")
             : downloadDirectory!;
 
-        var response = RequiredObject(_packageManager.DownloadInstallerJson(ToJsonString(request), outputDirectory));
+        var response = RequiredObject(InvokeNative(() => _packageManager.DownloadInstallerJson(ToJsonString(request), outputDirectory)));
         var manifest = RequiredObject(response, "manifest");
         var installerPath = RequiredString(response, "installer_path");
         var manifestPath = OptionalString(response, "manifest_path");
@@ -220,30 +230,42 @@ public sealed class PingetClient : IDisposable
             warnings);
     }
 
-    public JsonObject GetUserSettings() => RequiredObject(_packageManager.GetUserSettingsJson());
+    public JsonObject GetUserSettings() => RequiredObject(InvokeNative(_packageManager.GetUserSettingsJson));
 
     public JsonObject SetUserSettings(JsonObject userSettings, bool merge) =>
-        RequiredObject(_packageManager.SetUserSettingsJson(ToJsonString(userSettings), merge));
+        RequiredObject(InvokeNative(() => _packageManager.SetUserSettingsJson(ToJsonString(userSettings), merge)));
 
     public bool TestUserSettings(JsonObject expected, bool ignoreNotSet) =>
-        _packageManager.TestUserSettingsJson(ToJsonString(expected), ignoreNotSet);
+        InvokeNative(() => _packageManager.TestUserSettingsJson(ToJsonString(expected), ignoreNotSet));
 
-    public JsonObject GetAdminSettings() => RequiredObject(_packageManager.GetAdminSettingsJson());
+    public JsonObject GetAdminSettings() => RequiredObject(InvokeNative(_packageManager.GetAdminSettingsJson));
 
-    public void SetAdminSetting(string name, bool enabled) => _packageManager.SetAdminSetting(name, enabled);
+    public void SetAdminSetting(string name, bool enabled) => InvokeNative(() => _packageManager.SetAdminSetting(name, enabled));
 
     public void AssertPackageManager(string? version, bool latest, bool includePrerelease)
     {
+        var issues = new List<string>();
+
         if (!string.IsNullOrWhiteSpace(version) &&
             !string.Equals(version, GetVersion(), StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException($"Requested version '{version}' does not match Pinget version '{GetVersion()}'.");
+            issues.Add($"Requested version '{version}' does not match Pinget version '{GetVersion()}'.");
         }
 
-        _ = _packageManager.GetDefaultAppRoot();
-        _ = _packageManager.ListSourcesJson();
-        _ = _packageManager.GetAdminSettingsJson();
-        _ = _packageManager.GetUserSettingsJson();
+        try
+        {
+            _ = InvokeNative(_packageManager.GetDefaultAppRoot);
+            _ = InvokeNative(_packageManager.ListSourcesJson);
+            _ = InvokeNative(_packageManager.GetAdminSettingsJson);
+            _ = InvokeNative(_packageManager.GetUserSettingsJson);
+        }
+        catch (Exception ex)
+        {
+            issues.Add(ex.Message);
+        }
+
+        if (issues.Count != 0)
+            throw new InvalidOperationException(string.Join(Environment.NewLine, issues));
     }
 
     public CommandResult<int> RepairPackageManager(string? version, bool latest, bool includePrerelease, bool allUsers, bool force)
@@ -261,7 +283,17 @@ public sealed class PingetClient : IDisposable
         if (force)
             warnings.Add("Force is accepted for compatibility but Pinget repair does not require process shutdown today.");
 
-        _packageManager.EnsureSettingsFiles();
+        var appRoot = InvokeNative(_packageManager.GetDefaultAppRoot);
+        if (!string.IsNullOrWhiteSpace(appRoot))
+        {
+            Directory.CreateDirectory(appRoot);
+            Directory.CreateDirectory(Path.Combine(appRoot, "sources"));
+            var sourcesPath = Path.Combine(appRoot, "sources.json");
+            if (!File.Exists(sourcesPath))
+                InvokeNative(() => _packageManager.ResetSource(null, true));
+        }
+
+        InvokeNative(_packageManager.EnsureSettingsFiles);
         AssertPackageManager(null, false, false);
         return new CommandResult<int>(0, warnings);
     }
@@ -312,7 +344,7 @@ public sealed class PingetClient : IDisposable
             installerType,
             matchOption);
 
-        var result = RequiredObject(_packageManager.InstallJson(ToJsonString(request)));
+        var result = RequiredObject(InvokeNative(() => _packageManager.InstallJson(ToJsonString(request))));
         warnings.AddRange(WarningsFrom(result));
         return new CommandResult<PSInstallResult>(ToPsInstallResult(result, request, inputObject), warnings);
     }
@@ -337,9 +369,9 @@ public sealed class PingetClient : IDisposable
             ["mode"] = ToInstallerMode(mode),
         };
         SetIfNotNull(request, "log_path", Normalize(log));
-        SetIfNotNull((JsonObject)request["query"]!, "version", version ?? GetInstalledVersion(inputObject));
+        SetIfNotNull((JsonObject)request["query"]!, "version", Normalize(version) ?? GetInstalledVersion(inputObject));
 
-        var result = RequiredObject(_packageManager.UninstallJson(ToJsonString(request)));
+        var result = RequiredObject(InvokeNative(() => _packageManager.UninstallJson(ToJsonString(request))));
         return new CommandResult<PSUninstallResult>(ToPsUninstallResult(result, request, inputObject), WarningsFrom(result));
     }
 
@@ -381,7 +413,7 @@ public sealed class PingetClient : IDisposable
             ["exact"] = PSEnumMapping.UsesExactMatch(matchOption),
         };
 
-        var matches = RequiredObject(_packageManager.ListJson(ToJsonString(listQuery)));
+        var matches = RequiredObject(InvokeNative(() => _packageManager.ListJson(ToJsonString(listQuery))));
         warnings.AddRange(WarningsFrom(matches));
         var results = UpdateBatch.Run(
             RequiredArray(matches, "Matches").OfType<JsonObject>(),
@@ -411,7 +443,7 @@ public sealed class PingetClient : IDisposable
                     installerType,
                     // Each upgrade target is installed by its exact package id.
                     PSPackageFieldMatchOption.EqualsCaseInsensitive);
-                var result = RequiredObject(_packageManager.InstallJson(ToJsonString(request)));
+                var result = RequiredObject(InvokeNative(() => _packageManager.InstallJson(ToJsonString(request))));
                 warnings.AddRange(WarningsFrom(result));
                 return ToPsInstallResult(result, request, new PSInstalledCatalogPackage(
                     RequiredString(match, "Id"),
@@ -448,11 +480,13 @@ public sealed class PingetClient : IDisposable
             ["ignore_security_hash"] = allowHashMismatch,
             ["force"] = force,
             ["mode"] = ToInstallerMode(mode),
+            // WinGet's RepairOptions accept package agreements by default and the cmdlets have no switch for it.
+            ["accept_package_agreements"] = true,
         };
         SetIfNotNull(request, "log_path", Normalize(log));
-        SetIfNotNull((JsonObject)request["query"]!, "version", version ?? GetInstalledVersion(inputObject));
+        SetIfNotNull((JsonObject)request["query"]!, "version", Normalize(version) ?? GetInstalledVersion(inputObject));
 
-        var result = RequiredObject(_packageManager.RepairJson(ToJsonString(request)));
+        var result = RequiredObject(InvokeNative(() => _packageManager.RepairJson(ToJsonString(request))));
         var repairedVersion = Normalize(version) ?? GetInstalledVersion(inputObject) ?? RequiredString(result, "version");
         return new CommandResult<PSRepairResult>(ToPsRepairResult(result, request, new PSInstalledCatalogPackage(
             RequiredString(result, "package_id"),
@@ -551,7 +585,7 @@ public sealed class PingetClient : IDisposable
         PSPackageFieldMatchOption matchOption)
     {
         var queryObject = BuildTargetQuery(inputObject, id, name, moniker, source, query, matchOption);
-        SetIfNotNull(queryObject, "version", version ?? GetCatalogVersion(inputObject));
+        SetIfNotNull(queryObject, "version", Normalize(version) ?? GetCatalogVersion(inputObject));
         SetIfNotNull(queryObject, "locale", locale);
         SetIfNotNull(queryObject, "installer_architecture", architecture == PSProcessorArchitecture.Default ? null : architecture.ToString());
         SetIfNotNull(queryObject, "installer_type", installerType == PSPackageInstallerType.Default ? null : installerType.ToString());
@@ -634,6 +668,22 @@ public sealed class PingetClient : IDisposable
     private static List<string> HeaderWarnings(IDictionary? headers)
     {
         if (headers is null || headers.Count == 0)
+            return new List<string>();
+
+        var hasAnyHeader = false;
+        foreach (DictionaryEntry entry in headers)
+        {
+            if (entry.Key is null)
+                continue;
+
+            var name = Normalize(entry.Key.ToString())
+                ?? throw new InvalidOperationException("Header name is required.");
+            _ = Normalize(entry.Value?.ToString())
+                ?? throw new InvalidOperationException($"Header '{name}' requires a value.");
+            hasAnyHeader = true;
+        }
+
+        if (!hasAnyHeader)
             return new List<string>();
 
         return new List<string>
@@ -748,6 +798,46 @@ public sealed class PingetClient : IDisposable
             target[name] = value;
     }
 
+    private static void SetStringArrayIfAny(JsonObject target, string name, IReadOnlyList<string>? values)
+    {
+        if (values is null || values.Count == 0)
+            return;
+
+        var array = new JsonArray();
+        foreach (var value in values)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+                array.Add(value);
+        }
+
+        if (array.Count > 0)
+            target[name] = array;
+    }
+
+    private static T InvokeNative<T>(Func<T> action)
+    {
+        try
+        {
+            return action();
+        }
+        catch (COMException ex)
+        {
+            throw new InvalidOperationException(ex.Message, ex);
+        }
+    }
+
+    private static void InvokeNative(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (COMException ex)
+        {
+            throw new InvalidOperationException(ex.Message, ex);
+        }
+    }
+
     private static JsonObject RequiredObject(string json)
     {
         return JsonNode.Parse(json) as JsonObject
@@ -805,11 +895,13 @@ public sealed class PingetClient : IDisposable
     }
 
     private static string RequiredString(JsonObject source, string name) =>
-        OptionalString(source, name) ?? throw new InvalidOperationException($"The native Pinget COM bridge returned a source without '{name}'.");
+        OptionalString(source, name) ?? throw new InvalidOperationException($"The native Pinget COM bridge returned an object without '{name}'.");
 
     private static string? OptionalString(JsonObject source, string name) => source[name]?.GetValue<string>();
 
     private static DateTime? ParseDateTime(string? value) =>
-        DateTime.TryParse(value, out var parsed) ? parsed : null;
+        DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed)
+            ? parsed
+            : null;
 }
 #endif

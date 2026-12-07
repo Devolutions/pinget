@@ -149,5 +149,8 @@ namespace Devolutions.Pinget.ComInterop
 
         [PreserveSig]
         int GetLastError([MarshalAs(UnmanagedType.BStr)] out string value);
+
+        [PreserveSig]
+        int AddSourceJson([MarshalAs(UnmanagedType.BStr)] string requestJson);
     }
 }

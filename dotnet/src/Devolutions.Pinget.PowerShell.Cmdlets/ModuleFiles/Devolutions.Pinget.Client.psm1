@@ -6,24 +6,27 @@ if ([string]::IsNullOrWhiteSpace($edition)) {
 }
 
 if ($edition -eq 'Desktop') {
-    $implementationRoot = Join-Path $PSScriptRoot 'Desktop\net48'
+    $implementationRoot = [System.IO.Path]::Combine($PSScriptRoot, 'Desktop', 'net48')
 }
 elseif ($edition -eq 'Core') {
-    $coreRoot = Join-Path $PSScriptRoot 'Core'
+    $coreRoot = [System.IO.Path]::Combine($PSScriptRoot, 'Core')
     $preferredFrameworks = @('net10.0', 'net8.0')
     $implementationRoot = $null
     foreach ($framework in $preferredFrameworks) {
-        $candidate = Join-Path $coreRoot $framework
-        if (Test-Path -LiteralPath (Join-Path $candidate 'Devolutions.Pinget.PowerShell.Cmdlets.dll')) {
+        $candidate = [System.IO.Path]::Combine($coreRoot, $framework)
+        if ([System.IO.File]::Exists([System.IO.Path]::Combine($candidate, 'Devolutions.Pinget.PowerShell.Cmdlets.dll'))) {
             $implementationRoot = $candidate
             break
         }
     }
 
-    if ($null -eq $implementationRoot -and (Test-Path -LiteralPath $coreRoot)) {
-        $implementationRoot = Get-ChildItem -LiteralPath $coreRoot -Directory |
-            Sort-Object -Property Name -Descending |
-            Select-Object -First 1 -ExpandProperty FullName
+    if ($null -eq $implementationRoot -and [System.IO.Directory]::Exists($coreRoot)) {
+        $candidates = [System.IO.Directory]::GetDirectories($coreRoot)
+        if ($candidates.Length -gt 0) {
+            [System.Array]::Sort($candidates, [System.StringComparer]::OrdinalIgnoreCase)
+            [System.Array]::Reverse($candidates)
+            $implementationRoot = $candidates[0]
+        }
     }
 }
 else {
@@ -34,8 +37,8 @@ if ([string]::IsNullOrWhiteSpace($implementationRoot)) {
     throw "No Pinget implementation folder was found for PowerShell edition '$edition'."
 }
 
-$binaryModule = Join-Path $implementationRoot 'Devolutions.Pinget.PowerShell.Cmdlets.dll'
-if (-not (Test-Path -LiteralPath $binaryModule)) {
+$binaryModule = [System.IO.Path]::Combine($implementationRoot, 'Devolutions.Pinget.PowerShell.Cmdlets.dll')
+if (-not [System.IO.File]::Exists($binaryModule)) {
     throw "Pinget binary module not found: $binaryModule"
 }
 

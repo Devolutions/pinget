@@ -86,6 +86,13 @@ Describe 'Pinget module exports' {
 
         $aliases | Should -BeNullOrEmpty
     }
+
+    It 'does not bundle System.Management.Automation.dll' {
+        $moduleRoot = Split-Path -Path $ModulePath -Parent
+        $bundled = @(Get-ChildItem -Path $moduleRoot -Filter 'System.Management.Automation.dll' -Recurse -ErrorAction SilentlyContinue)
+
+        $bundled | Should -BeNullOrEmpty
+    }
 }
 
 Describe 'Pinget command metadata' {
@@ -140,28 +147,123 @@ Describe 'Pinget source compatibility' {
     }
 
     It 'throws for a missing named source' {
-        { Get-PingetSource -Name 'Pinget.Missing.Source' } | Should -Throw
+        { Get-PingetSource -Name 'Pinget.Missing.Source' } | Should -Throw -ExceptionType ([System.InvalidOperationException])
+    }
+
+    It 'round-trips code-signing pins on pre-indexed sources' {
+        $pinnedName = 'PingetPinnedSource'
+        $thumbprint = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+        try
+        {
+            Add-PingetSource `
+                -Name $pinnedName `
+                -Argument 'https://packages.example.test/pinned' `
+                -Type 'Microsoft.PreIndexed.Package' `
+                -TrustLevel Trusted `
+                -Explicit `
+                -Priority 17 `
+                -Publisher 'CN=Devolutions' `
+                -CertThumbprint @("sha256:$($thumbprint.ToUpperInvariant())") `
+                -ArtifactSigningPublisherId @('1.2.3.4')
+
+            $source = Get-PingetSource -Name $pinnedName
+            $source.Publisher | Should -Be 'CN=Devolutions'
+            @($source.CertThumbprints) | Should -Be @($thumbprint)
+            @($source.ArtifactSigningPublisherIds) | Should -Be @('1.2.3.4')
+            $source.Explicit | Should -BeTrue
+            $source.Priority | Should -Be 17
+        }
+        finally
+        {
+            Remove-PingetSource -Name $pinnedName -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'throws InvalidOperationException when removing a missing source' {
+        { Remove-PingetSource -Name 'Pinget.Missing.Source' } | Should -Throw -ExceptionType ([System.InvalidOperationException])
     }
 }
 
-Describe 'Pinget package object parity' {
+Describe 'Pinget settings and package manager parity' {
+    It 'round-trips user settings with numeric types preserved' {
+        $result = Set-PingetUserSetting -UserSettings @{
+            telemetry = @{ disable = $true }
+            numeric = @{
+                count = 42
+                ratio = [decimal]1.5
+                values = @(1, 'two', $true)
+            }
+        }
+
+        $result['telemetry']['disable'] | Should -BeTrue
+        $result['numeric']['count'] | Should -Be 42
+        ($result['numeric']['count'] -is [ValueType]) | Should -BeTrue
+        $result['numeric']['ratio'] | Should -Be 1.5
+        ($result['numeric']['ratio'] -is [ValueType]) | Should -BeTrue
+        $result['numeric']['values'][0] | Should -Be 1
+        ($result['numeric']['values'][0] -is [ValueType]) | Should -BeTrue
+
+        Test-PingetUserSetting -UserSettings @{ telemetry = @{ disable = $true } } -IgnoreNotSet | Should -BeTrue
+        Test-PingetUserSetting -UserSettings @{ telemetry = @{ disable = $true } } | Should -BeFalse
+
+        $merged = Set-PingetUserSetting -UserSettings @{ visual = @{ progressBar = 'accent' } } -Merge
+        $merged['telemetry']['disable'] | Should -BeTrue
+        $merged['visual']['progressBar'] | Should -Be 'accent'
+    }
+
+    It 'toggles administrator settings and supports plain text output' {
+        Enable-PingetSetting -Name LocalManifestFiles
+        (Get-PingetSetting)['LocalManifestFiles'] | Should -BeTrue
+
+        Disable-PingetSetting -Name LocalManifestFiles
+        (Get-PingetSetting)['LocalManifestFiles'] | Should -BeFalse
+
+        $plain = Get-PingetSetting -AsPlainText
+        $plain | Should -BeOfType [string]
+        ($plain | ConvertFrom-Json).LocalManifestFiles | Should -BeFalse
+    }
+
+    It 'asserts and repairs package manager state' {
+        { Assert-PingetPackageManager } | Should -Not -Throw
+        { Assert-PingetPackageManager -Version '99.99.99' } | Should -Throw -ExceptionType ([System.InvalidOperationException])
+
+        $repairWarnings = @()
+        $exitCode = Repair-PingetPackageManager -Latest -WarningVariable repairWarnings -WarningAction SilentlyContinue
+        $exitCode | Should -Be 0
+        $repairWarnings.Count | Should -BeGreaterThan 0
+    }
+
+    It 'validates header entries consistently' {
+        { Install-PingetPackage -Id 'Pinget.Missing.Pkg' -Source $script:sourceName -Header @{ 'X-Empty' = '' } -Confirm:$false } |
+            Should -Throw -ExceptionType ([System.InvalidOperationException])
+    }
+}
+
+Describe 'Pinget package object parity' -Tag 'PackageQueries' {
     BeforeAll {
         Add-PingetParitySource
-        $script:foundPackage = Find-PingetPackage -Id 'WinMerge.WinMerge' -Source $script:sourceName | Select-Object -First 1
+        $script:foundPackage = Find-PingetPackage -Id 'WinMerge.WinMerge' -Source $script:sourceName -ErrorAction Stop -WarningAction Stop | Select-Object -First 1
         if ($null -eq $script:foundPackage)
         {
             $script:supportsPackageOperationTests = $false
         }
     }
 
-    It 'exposes upstream-like package members' {
-        if (-not $script:supportsPackageOperationTests)
-        {
-            Set-ItResult -Skipped -Because $script:skipPackageOperationReason
-            return
-        }
+    It 'returns no results for an unmatched installed package query' {
+        $packages = @(Get-PingetPackage -Id 'Pinget.Compatibility.Missing' -Source $script:sourceName -MatchOption EqualsCaseInsensitive -ErrorAction Stop -WarningAction Stop)
 
+        $packages.Count | Should -Be 0
+    }
+
+    It 'returns no results when no installed package matches the update query' {
+        $results = @(Update-PingetPackage -Id 'Pinget.Compatibility.Missing' -Source $script:sourceName -MatchOption EqualsCaseInsensitive -Confirm:$false -ErrorAction Stop -WarningAction Stop)
+
+        $results.Count | Should -Be 0
+    }
+
+    It 'exposes upstream-like package members' {
         $script:foundPackage | Should -Not -BeNullOrEmpty
+        $script:foundPackage.Id | Should -Be 'WinMerge.WinMerge'
         ($script:foundPackage | Get-Member -Name 'AvailableVersions').MemberType | Should -Be 'Property'
         ($script:foundPackage | Get-Member -Name 'CheckInstalledStatus').MemberType | Should -Be 'Method'
         ($script:foundPackage | Get-Member -Name 'GetPackageVersionInfo').MemberType | Should -Be 'Method'

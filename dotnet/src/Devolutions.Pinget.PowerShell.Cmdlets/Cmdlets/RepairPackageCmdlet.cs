@@ -9,11 +9,17 @@ namespace Devolutions.Pinget.PowerShell.Cmdlets.Cmdlets;
 [OutputType(typeof(PSRepairResult))]
 public sealed class RepairPackageCmdlet : PackageCmdlet
 {
+    private string? _log;
+
     [Parameter(ValueFromPipelineByPropertyName = true)]
     public PSPackageRepairMode Mode { get; set; } = PSPackageRepairMode.Default;
 
     [Parameter]
-    public string? Log { get; set; }
+    public string? Log
+    {
+        get => _log;
+        set => _log = ResolvePowerShellPath(value);
+    }
 
     [Parameter(ValueFromPipelineByPropertyName = true)]
     public SwitchParameter AllowHashMismatch { get; set; }

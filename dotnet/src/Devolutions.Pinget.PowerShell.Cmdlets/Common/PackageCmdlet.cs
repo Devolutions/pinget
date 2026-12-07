@@ -21,4 +21,18 @@ public abstract class PackageCmdlet : FinderCmdlet
 
     [Parameter(ValueFromPipelineByPropertyName = true)]
     public string? Version { get; set; }
+
+    protected string? ResolvePowerShellPath(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return value;
+
+        if (Path.IsPathRooted(value))
+            return value;
+
+        var currentLocation = SessionState?.Path?.CurrentFileSystemLocation?.Path;
+        return string.IsNullOrWhiteSpace(currentLocation)
+            ? value
+            : Path.Combine(currentLocation, value);
+    }
 }
