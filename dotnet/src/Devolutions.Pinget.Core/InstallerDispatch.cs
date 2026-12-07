@@ -407,23 +407,28 @@ internal static class InstallerDispatch
             return RunMsiDirect(path, args);
         }
 
-        var shellArgs = BuildArguments("msi", request, manifest, installer, path, includeMsiInstallTarget: true);
+        var shellArgs = BuildParameters("msi", request, manifest, installer, path);
         return RunShellExecute(SystemToolPath(MsiexecExe), shellArgs, ShouldElevateMsiShellExecute(installer));
     }
 
+    // The direct MSI parser needs individual arguments; supplied fragments must reach
+    // msiexec verbatim rather than having their installer-specific quoting rewritten.
     internal static bool ShouldRunMsiDirect(InstallRequest request, Installer installer) =>
         request.Mode == InstallerMode.Silent &&
-        !ShouldElevateMsiShellExecute(installer);
+        !ShouldElevateMsiShellExecute(installer) &&
+        request.Override is null &&
+        request.Custom is null &&
+        installer.Switches.IsEmpty();
 
     internal static bool ShouldElevateMsiShellExecute(Installer installer) =>
         string.Equals(installer.Scope, "machine", StringComparison.OrdinalIgnoreCase);
 
-    private static int RunShellExecute(string path, IReadOnlyList<string> args, bool runAs = false)
+    private static int RunShellExecute(string path, string parameters, bool runAs = false)
     {
         var psi = new ProcessStartInfo(path)
         {
             UseShellExecute = true,
-            Arguments = JoinArguments(args),
+            Arguments = parameters,
             WindowStyle = ProcessWindowStyle.Normal,
         };
         if (runAs)
@@ -487,7 +492,7 @@ internal static class InstallerDispatch
         string[] args = ["-NoProfile", "-NonInteractive", "-Command", script];
 
         if (isMachine)
-            return RunShellExecute(SystemToolPath(WindowsPowerShellExe), args, runAs: true);
+            return RunShellExecute(SystemToolPath(WindowsPowerShellExe), JoinArguments(args), runAs: true);
 
         var psi = new ProcessStartInfo(SystemToolPath(WindowsPowerShellExe))
         {
@@ -1726,7 +1731,7 @@ internal static class InstallerDispatch
 
     private static int RunExe(string path, string installerType, InstallRequest request, Manifest manifest, Installer installer)
     {
-        return RunShellExecute(path, BuildArguments(installerType, request, manifest, installer, path));
+        return RunShellExecute(path, BuildParameters(installerType, request, manifest, installer, path));
     }
 
     internal static List<string> BuildArguments(string installerType, InstallerMode mode, Installer installer)
@@ -1737,21 +1742,32 @@ internal static class InstallerDispatch
             installer);
 
     internal static List<string> BuildArguments(string installerType, InstallRequest request, Manifest manifest, Installer installer, string? installerPath = null, bool includeMsiInstallTarget = true)
+        => BuildArgumentParts(installerType, request, installer, installerPath, includeMsiInstallTarget, verbatimSwitches: false);
+
+    internal static string BuildParameters(string installerType, InstallRequest request, Manifest manifest, Installer installer, string? installerPath = null)
+        => string.Join(' ', BuildArgumentParts(installerType, request, installer, installerPath, includeMsiInstallTarget: true, verbatimSwitches: true));
+
+    private static List<string> BuildArgumentParts(string installerType, InstallRequest request, Installer installer, string? installerPath, bool includeMsiInstallTarget, bool verbatimSwitches)
     {
         var normalizedType = installerType.ToLowerInvariant();
         var args = new List<string>();
+        Action<List<string>, string?> append = verbatimSwitches ? AppendRawSwitch : AppendSwitch;
 
         // --override replaces the installer switches, never the msiexec target: without
         // `/i <package>`, msiexec has nothing to install (WinGet always keeps it).
         if (includeMsiInstallTarget && normalizedType is ("msi" or "wix"))
         {
             args.Add("/i");
-            args.Add(installerPath ?? throw new InvalidOperationException("Installer path is required for MSI arguments."));
+            var path = installerPath ?? throw new InvalidOperationException("Installer path is required for MSI arguments.");
+            args.Add(verbatimSwitches ? QuoteArgument(path) : path);
         }
 
-        if (!string.IsNullOrWhiteSpace(request.Override))
+        if (request.Override is not null)
         {
-            args.AddRange(SplitArguments(request.Override!));
+            if (verbatimSwitches)
+                args.Add(request.Override);
+            else
+                args.AddRange(SplitArguments(request.Override));
             return args;
         }
 
@@ -1769,17 +1785,23 @@ internal static class InstallerDispatch
             ? requestedSwitch
             : DefaultExperienceSwitch(normalizedType, request.Mode) ?? otherSwitch;
 
-        AppendSwitch(args, experienceSwitch);
-        AppendSwitch(args, ResolveTemplate(installer.Switches.Log, DefaultLogSwitch(normalizedType), request.LogPath, request.InstallLocation));
-        AppendSwitch(args, installer.Switches.Custom);
-        AppendSwitch(args, request.Custom);
+        append(args, experienceSwitch);
+        append(args, ResolveTemplate(installer.Switches.Log, DefaultLogSwitch(normalizedType), request.LogPath, request.InstallLocation));
+        append(args, installer.Switches.Custom);
+        append(args, request.Custom);
         // WinGet appends `Upgrade` after the custom switches when updating an existing installation; the install
         // flow clears it for a fresh install.
-        AppendSwitch(args, installer.Switches.Upgrade);
+        append(args, installer.Switches.Upgrade);
         // Like WinGet, the InstallLocation switch is only added when --location is supplied, even when the
         // manifest's switch has no <INSTALLPATH> token.
         if (!string.IsNullOrWhiteSpace(request.InstallLocation))
-            AppendInstallLocationSwitch(args, ResolveTemplate(installer.Switches.InstallLocation, DefaultInstallLocationSwitch(normalizedType), request.LogPath, request.InstallLocation));
+        {
+            var location = ResolveTemplate(installer.Switches.InstallLocation, DefaultInstallLocationSwitch(normalizedType), request.LogPath, request.InstallLocation);
+            if (verbatimSwitches)
+                AppendRawSwitch(args, location);
+            else
+                AppendInstallLocationSwitch(args, location);
+        }
 
         return args;
     }
@@ -2599,6 +2621,12 @@ internal static class InstallerDispatch
     {
         if (!string.IsNullOrWhiteSpace(value))
             args.AddRange(SplitArguments(value));
+    }
+
+    private static void AppendRawSwitch(List<string> args, string? value)
+    {
+        if (!string.IsNullOrWhiteSpace(value))
+            args.Add(value);
     }
 
     private static bool IsProductCodeLike(string? value)
