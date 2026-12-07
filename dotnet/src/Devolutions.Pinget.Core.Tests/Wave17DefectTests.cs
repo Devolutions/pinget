@@ -25,6 +25,89 @@ public class Wave17DefectTests
         return connection;
     }
 
+    private static SqliteConnection SharedIdentityDb() => MemoryDb("""
+        CREATE TABLE packages (rowid INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE productcodes2 (productcode TEXT, package INT64);
+        CREATE TABLE upgradecodes2 (upgradecode TEXT, package INT64);
+        CREATE TABLE pfns2 (pfn TEXT, package INT64);
+        CREATE TABLE norm_names2 (norm_name TEXT, package INT64);
+        CREATE TABLE norm_publishers2 (norm_publisher TEXT, package INT64);
+        INSERT INTO packages VALUES (100, 'Google Chrome Dev'), (200, 'Google Chrome');
+        INSERT INTO productcodes2 VALUES ('google chrome', 100), ('google chrome', 200);
+        INSERT INTO upgradecodes2 VALUES ('google chrome', 100), ('google chrome', 200);
+        INSERT INTO pfns2 VALUES ('google chrome', 100), ('google chrome', 200);
+        INSERT INTO norm_names2 VALUES ('googlechrome', 200);
+        INSERT INTO norm_publishers2 VALUES ('google', 200);
+        """);
+
+    private static InstalledPackage SharedIdentityInstalled(string field) => Installed("GOOGLE Chrome", "Google Chrome") with
+    {
+        Publisher = "Google",
+        ProductCodes = field == "ProductCode" ? ["Google Chrome"] : [],
+        UpgradeCodes = field == "UpgradeCode" ? ["Google Chrome"] : [],
+        PackageFamilyNames = field == "PackageFamilyName" ? ["Google Chrome"] : [],
+    };
+
+    [Theory]
+    [InlineData("ProductCode")]
+    [InlineData("UpgradeCode")]
+    [InlineData("PackageFamilyName")]
+    public void IdentityMatchV2_DisambiguatesSharedIdentifiersByDisplayName(string field)
+    {
+        using var connection = SharedIdentityDb();
+        var package = SharedIdentityInstalled(field);
+        Assert.Equal((200L, field), Repository.LookupIdentityMatchV2ForTesting(connection, package));
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            DELETE FROM productcodes2;
+            DELETE FROM upgradecodes2;
+            DELETE FROM pfns2;
+            INSERT INTO productcodes2 VALUES ('google chrome', 200), ('google chrome', 100);
+            INSERT INTO upgradecodes2 VALUES ('google chrome', 200), ('google chrome', 100);
+            INSERT INTO pfns2 VALUES ('google chrome', 200), ('google chrome', 100);
+            """;
+        cmd.ExecuteNonQuery();
+        Assert.Equal((200L, field), Repository.LookupIdentityMatchV2ForTesting(connection, package));
+    }
+
+    [Theory]
+    [InlineData("ProductCode")]
+    [InlineData("UpgradeCode")]
+    [InlineData("PackageFamilyName")]
+    public void IdentityMatchV2_LeavesAmbiguousNamesForNormalizedFallback(string field)
+    {
+        using var connection = SharedIdentityDb();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "UPDATE packages SET name = 'Google Chrome' WHERE rowid = 100";
+        cmd.ExecuteNonQuery();
+        var package = SharedIdentityInstalled(field);
+        Assert.Null(Repository.LookupIdentityMatchV2ForTesting(connection, package));
+        Assert.Equal(200L, Repository.LookupInstalledNormalizedIdentityForTesting(
+            connection, NameNormalization.NormalizeName(package.Name), "google"));
+        Assert.Null(Repository.LookupIdentityMatchV2ForTesting(connection, package with { Name = "Unrelated Browser" }));
+        Assert.Null(Repository.LookupIdentityMatchV2ForTesting(connection, package with { Name = "" }));
+    }
+
+    [Fact]
+    public void IdentityMatchV2_PreservesUniqueIdentifiersAndUpgradePrecedence()
+    {
+        using var connection = SharedIdentityDb();
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            DELETE FROM productcodes2;
+            INSERT INTO productcodes2 VALUES ('google chrome', 100), ('google chrome', 100);
+            DELETE FROM upgradecodes2;
+            INSERT INTO upgradecodes2 VALUES ('chrome family', 200);
+            """;
+        cmd.ExecuteNonQuery();
+        var package = SharedIdentityInstalled("ProductCode");
+        Assert.Equal((100L, "ProductCode"), Repository.LookupIdentityMatchV2ForTesting(connection, package));
+        package = package with { UpgradeCodes = ["Chrome Family"] };
+        Assert.Equal((200L, "UpgradeCode"), Repository.LookupIdentityMatchV2ForTesting(connection, package));
+        package = package with { PackageFamilyNames = ["Missing PFN"] };
+        Assert.Equal((200L, "UpgradeCode"), Repository.LookupIdentityMatchV2ForTesting(connection, package));
+    }
+
     // ── W17-1: the SAP Business Objects short-circuit still case-folds ──
 
     [Fact]

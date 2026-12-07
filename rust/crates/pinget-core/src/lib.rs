@@ -6022,19 +6022,19 @@ struct V2PackageMetadata {
 
 /// Looks up a v2 catalog package whose identity (PackageFamilyName, ProductCode,
 /// or UpgradeCode) matches the installed package. Returns the `packages.rowid`
-/// and the field that produced the match. This is winget's primary correlation
-/// path; falling back to display-name matching is only correct for ARP entries
-/// that lack all three identifiers.
+/// and the field that produced the match. Shared identifiers require a unique
+/// normalized DisplayName match; unresolved ties are left for the normalized
+/// name/publisher fallback.
 fn lookup_identity_match_v2(
     connection: &Connection,
     package: &InstalledPackage,
 ) -> Result<Option<(i64, &'static str)>> {
     for pfn in &package.package_family_names {
-        if let Some(rowid) = query_optional_value(
+        if let Some(rowid) = lookup_identity_candidate_v2(
             connection,
-            "SELECT package FROM pfns2 WHERE pfn = ?1 LIMIT 1",
-            vec![SqlValue::Text(pfn.to_ascii_lowercase())],
-            |row| row_i64(row, 0),
+            "SELECT DISTINCT p.rowid, p.name FROM pfns2 c JOIN packages p ON p.rowid = c.package WHERE c.pfn = ?1",
+            pfn,
+            &package.name,
         )? {
             return Ok(Some((rowid, "PackageFamilyName")));
         }
@@ -6048,26 +6048,57 @@ fn lookup_identity_match_v2(
     // the upgrade-side match represents the user's "package family" — the
     // one winget uses.
     for code in &package.upgrade_codes {
-        if let Some(rowid) = query_optional_value(
+        if let Some(rowid) = lookup_identity_candidate_v2(
             connection,
-            "SELECT package FROM upgradecodes2 WHERE upgradecode = ?1 LIMIT 1",
-            vec![SqlValue::Text(code.to_ascii_lowercase())],
-            |row| row_i64(row, 0),
+            "SELECT DISTINCT p.rowid, p.name FROM upgradecodes2 c JOIN packages p ON p.rowid = c.package WHERE c.upgradecode = ?1",
+            code,
+            &package.name,
         )? {
             return Ok(Some((rowid, "UpgradeCode")));
         }
     }
     for code in &package.product_codes {
-        if let Some(rowid) = query_optional_value(
+        if let Some(rowid) = lookup_identity_candidate_v2(
             connection,
-            "SELECT package FROM productcodes2 WHERE productcode = ?1 LIMIT 1",
-            vec![SqlValue::Text(code.to_ascii_lowercase())],
-            |row| row_i64(row, 0),
+            "SELECT DISTINCT p.rowid, p.name FROM productcodes2 c JOIN packages p ON p.rowid = c.package WHERE c.productcode = ?1",
+            code,
+            &package.name,
         )? {
             return Ok(Some((rowid, "ProductCode")));
         }
     }
     Ok(None)
+}
+
+fn lookup_identity_candidate_v2(
+    connection: &Connection,
+    sql: &str,
+    value: &str,
+    installed_name: &str,
+) -> Result<Option<i64>> {
+    let candidates = query_rows(
+        connection,
+        sql,
+        vec![SqlValue::Text(value.to_ascii_lowercase())],
+        |row| Ok((row_i64(row, 0)?, row_string(row, 1)?)),
+    )?;
+    if let [(rowid, _)] = candidates.as_slice() {
+        return Ok(Some(*rowid));
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    // Historical identifiers can belong to several channels. Only a unique
+    // normalized DisplayName match can safely break that tie.
+    let normalized_name = name_normalization::normalize_name(installed_name).name;
+    if normalized_name.is_empty() {
+        return Ok(None);
+    }
+    let mut matching = candidates
+        .iter()
+        .filter(|(_, name)| name_normalization::normalize_name(name).name == normalized_name);
+    let rowid = matching.next().map(|(rowid, _)| *rowid);
+    Ok(if matching.next().is_none() { rowid } else { None })
 }
 
 fn installed_db_identity_tables_present(connection: &Connection) -> Result<bool> {
@@ -19161,6 +19192,142 @@ Installers:
             .expect("query")
             .expect("unique match");
         assert_eq!(rowid, 100);
+    }
+
+    fn shared_identity_fixture(field: &str) -> (Connection, InstalledPackage) {
+        let connection = Repository::open_sqlite_connection(PathBuf::from(":memory:")).expect("open in-memory db");
+        execute_batch_sql(
+            &connection,
+            "CREATE TABLE packages (rowid INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE productcodes2 (productcode TEXT, package INT64);
+             CREATE TABLE upgradecodes2 (upgradecode TEXT, package INT64);
+             CREATE TABLE pfns2 (pfn TEXT, package INT64);
+             CREATE TABLE norm_names2 (norm_name TEXT, package INT64);
+             CREATE TABLE norm_publishers2 (norm_publisher TEXT, package INT64);
+             INSERT INTO packages VALUES (100, 'Google Chrome Dev'), (200, 'Google Chrome');
+             INSERT INTO productcodes2 VALUES ('google chrome', 100), ('google chrome', 200);
+             INSERT INTO upgradecodes2 VALUES ('google chrome', 100), ('google chrome', 200);
+             INSERT INTO pfns2 VALUES ('google chrome', 100), ('google chrome', 200);
+             INSERT INTO norm_names2 VALUES ('googlechrome', 200);
+             INSERT INTO norm_publishers2 VALUES ('google', 200);",
+        )
+        .expect("seed shared identifiers");
+        let package = InstalledPackage {
+            name: "GOOGLE Chrome".to_owned(),
+            local_id: "Google Chrome".to_owned(),
+            installed_version: "158.0.8127.108".to_owned(),
+            publisher: Some("Google".to_owned()),
+            scope: None,
+            installer_category: None,
+            install_location: None,
+            winget_package_identifier: None,
+            winget_source_identifier: None,
+            package_family_names: if field == "PackageFamilyName" {
+                vec!["Google Chrome".to_owned()]
+            } else {
+                Vec::new()
+            },
+            product_codes: if field == "ProductCode" {
+                vec!["Google Chrome".to_owned()]
+            } else {
+                Vec::new()
+            },
+            upgrade_codes: if field == "UpgradeCode" {
+                vec!["Google Chrome".to_owned()]
+            } else {
+                Vec::new()
+            },
+            correlated: None,
+            installed_version_canonical: false,
+            correlated_requires_explicit_upgrade: false,
+            correlated_lacks_compatible_installer: false,
+        };
+        (connection, package)
+    }
+
+    #[test]
+    fn identity_match_v2_disambiguates_shared_identifiers_by_display_name() {
+        for field in ["ProductCode", "UpgradeCode", "PackageFamilyName"] {
+            let (connection, package) = shared_identity_fixture(field);
+            assert_eq!(
+                lookup_identity_match_v2(&connection, &package).expect("lookup"),
+                Some((200, field)),
+                "{field}"
+            );
+            // Changing insertion order must not change the chosen channel.
+            execute_batch_sql(
+                &connection,
+                "DELETE FROM productcodes2;
+                DELETE FROM upgradecodes2;
+                DELETE FROM pfns2;
+                INSERT INTO productcodes2 VALUES ('google chrome', 200), ('google chrome', 100);
+                INSERT INTO upgradecodes2 VALUES ('google chrome', 200), ('google chrome', 100);
+                INSERT INTO pfns2 VALUES ('google chrome', 200), ('google chrome', 100);",
+            )
+            .expect("reorder");
+            assert_eq!(
+                lookup_identity_match_v2(&connection, &package).expect("lookup"),
+                Some((200, field)),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_match_v2_leaves_ambiguous_names_for_normalized_fallback() {
+        for field in ["ProductCode", "UpgradeCode", "PackageFamilyName"] {
+            let (connection, mut package) = shared_identity_fixture(field);
+            execute_batch_sql(
+                &connection,
+                "UPDATE packages SET name = 'Google Chrome' WHERE rowid = 100;",
+            )
+            .expect("tie");
+            assert_eq!(
+                lookup_identity_match_v2(&connection, &package).expect("lookup"),
+                None,
+                "{field}"
+            );
+            let normalized_name = name_normalization::normalize_name(&package.name);
+            assert_eq!(
+                lookup_installed_normalized_identity(&connection, &normalized_name, "google").expect("fallback"),
+                Some(200)
+            );
+            for name in ["Unrelated Browser", ""] {
+                package.name = name.to_owned();
+                assert_eq!(
+                    lookup_identity_match_v2(&connection, &package).expect("lookup"),
+                    None,
+                    "{field}: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn identity_match_v2_preserves_unique_identifiers_and_upgrade_precedence() {
+        let (connection, mut package) = shared_identity_fixture("ProductCode");
+        execute_batch_sql(
+            &connection,
+            "DELETE FROM productcodes2;
+            INSERT INTO productcodes2 VALUES ('google chrome', 100), ('google chrome', 100);
+            DELETE FROM upgradecodes2;
+            INSERT INTO upgradecodes2 VALUES ('chrome family', 200);",
+        )
+        .expect("unique identifiers");
+        assert_eq!(
+            lookup_identity_match_v2(&connection, &package).expect("lookup"),
+            Some((100, "ProductCode"))
+        );
+        package.upgrade_codes = vec!["Chrome Family".to_owned()];
+        assert_eq!(
+            lookup_identity_match_v2(&connection, &package).expect("lookup"),
+            Some((200, "UpgradeCode"))
+        );
+        package.package_family_names = vec!["Missing PFN".to_owned()];
+        assert_eq!(
+            lookup_identity_match_v2(&connection, &package).expect("lookup"),
+            Some((200, "UpgradeCode"))
+        );
     }
 
     #[test]
