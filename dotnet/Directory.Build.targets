@@ -1,0 +1,11 @@
+<Project>
+  <!--
+    scripts/check-semver.ps1 enables SDK package validation for a single package. Global -p: properties would
+    also flow into referenced projects (e.g. Devolutions.Pinget.ComInterop.Net48) that have no nuget.org baseline.
+  -->
+  <PropertyGroup Condition="'$(PingetSemverPackageId)' != '' and '$(PingetSemverPackageId)' == '$(PackageId)'">
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <PackageValidationBaselineVersion>$(PingetSemverBaselineVersion)</PackageValidationBaselineVersion>
+    <EnableStrictModeForBaselineValidation Condition="'$(PingetSemverStrict)' == 'true'">true</EnableStrictModeForBaselineValidation>
+  </PropertyGroup>
+</Project>

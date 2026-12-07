@@ -9,7 +9,7 @@ on:
         required: false
         type: string
       dry-run:
-        description: Build and package only; skip tag creation, GitHub release, and NuGet publication.
+        description: Build and package only; skip tag creation, GitHub release, and NuGet, PowerShell Gallery, and crates.io publication.
         required: false
         default: true
         type: boolean
@@ -32,6 +32,11 @@ on:
         required: false
         default: false
         type: boolean
+      publish-crates:
+        description: Publish pinget-core and pinget-publisher to crates.io during a manual release.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -51,10 +56,13 @@ jobs:
       package-env: ${{ steps.info.outputs.package-env }}
       publish-nuget: ${{ steps.info.outputs.publish-nuget }}
       publish-psgallery: ${{ steps.info.outputs.publish-psgallery }}
+      publish-crates: ${{ steps.info.outputs.publish-crates }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Package information
         id: info
@@ -66,12 +74,14 @@ jobs:
           $DryRun = $false
           $PublishNuget = $true
           $PublishPowerShellGallery = $true
+          $PublishCrates = $true
           $RequestedEnvironment = 'auto'
 
           if ($IsWorkflowDispatch) {
             try { $DryRun = [System.Boolean]::Parse('${{ inputs['dry-run'] }}') } catch { $DryRun = $true }
             try { $PublishNuget = [System.Boolean]::Parse('${{ inputs['publish-nuget'] }}') } catch { $PublishNuget = $false }
             try { $PublishPowerShellGallery = [System.Boolean]::Parse('${{ inputs['publish-psgallery'] }}') } catch { $PublishPowerShellGallery = $false }
+            try { $PublishCrates = [System.Boolean]::Parse('${{ inputs['publish-crates'] }}') } catch { $PublishCrates = $false }
 
             $RequestedEnvironment = '${{ inputs['github-env'] }}'.Trim().ToLowerInvariant()
             if ([string]::IsNullOrWhiteSpace($RequestedEnvironment)) {
@@ -98,7 +108,7 @@ jobs:
             }
           }
 
-          if ($RequestedEnvironment -eq 'test' -and ($IsMasterBranch -or (-not $DryRun -and ($PublishNuget -or $PublishPowerShellGallery)))) {
+          if ($RequestedEnvironment -eq 'test' -and ($IsMasterBranch -or (-not $DryRun -and ($PublishNuget -or $PublishPowerShellGallery -or $PublishCrates)))) {
             $PackageEnv = 'publish-prod'
             Write-Host '::notice::github-env=test was promoted to publish-prod'
           }
@@ -108,12 +118,14 @@ jobs:
               $DryRun = $true
               $PublishNuget = $false
               $PublishPowerShellGallery = $false
+              $PublishCrates = $false
             }
           }
 
           if ($DryRun) {
             $PublishNuget = $false
             $PublishPowerShellGallery = $false
+            $PublishCrates = $false
           }
 
           $Version = '${{ inputs.version }}'
@@ -151,6 +163,7 @@ jobs:
           "package-env=$PackageEnv" >> $Env:GITHUB_OUTPUT
           "publish-nuget=$($PublishNuget.ToString().ToLower())" >> $Env:GITHUB_OUTPUT
           "publish-psgallery=$($PublishPowerShellGallery.ToString().ToLower())" >> $Env:GITHUB_OUTPUT
+          "publish-crates=$($PublishCrates.ToString().ToLower())" >> $Env:GITHUB_OUTPUT
 
           Write-Host "::notice::Version: $Version"
           Write-Host "::notice::Tag: $TagName"
@@ -159,6 +172,32 @@ jobs:
           Write-Host "::notice::GitHubEnvMode: $RequestedEnvironment"
           Write-Host "::notice::PublishNuget: $PublishNuget"
           Write-Host "::notice::PublishPowerShellGallery: $PublishPowerShellGallery"
+          Write-Host "::notice::PublishCrates: $PublishCrates"
+
+      - name: Validate release version across manifests and lockfile
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.info.outputs.version }}
+        run: ./scripts/Set-PingetVersion.ps1 -Version $env:RELEASE_VERSION -Check
+
+      - name: Install cargo-semver-checks
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo install cargo-semver-checks --locked
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Enforce semantic versioning against the previous release
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.info.outputs.version }}
+        run: ./scripts/check-semver.ps1 -Version $env:RELEASE_VERSION
 
   rust-artifacts:
     name: Rust Artifacts (${{ matrix.name }})
@@ -817,3 +856,72 @@ jobs:
 
           Test-ModuleManifest -Path (Join-Path $modulePath 'Devolutions.Pinget.Client.psd1') | Out-Null
           Publish-Module -Path $modulePath -NuGetApiKey $env:PSGALLERY_NUGET_API_KEY -Verbose
+
+  publish-crates:
+    name: Publish crates.io
+    runs-on: ubuntu-latest
+    environment: cratesio-publish
+    permissions:
+      contents: read
+      id-token: write
+    needs:
+      - preflight
+      - rust-artifacts
+      - create-tag
+    if: ${{ fromJSON(needs.preflight.outputs.dry-run) == false && fromJSON(needs.preflight.outputs.publish-crates) == true }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Verify crate packaging
+        run: cargo package --manifest-path rust/Cargo.toml -p pinget-core -p pinget-publisher
+
+      - name: crates.io login (OIDC)
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish to crates.io
+        shell: pwsh
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+          PACKAGE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          $toPublish = @()
+          foreach ($crate in @('pinget-core', 'pinget-publisher')) {
+            $url = "https://crates.io/api/v1/crates/$crate/$env:PACKAGE_VERSION"
+            $status = curl -s -o /dev/null -w '%{http_code}' -A 'Devolutions-pinget-release (https://github.com/Devolutions/pinget)' $url
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to query crates.io for $crate $env:PACKAGE_VERSION."
+            }
+
+            if ($status -eq '200') {
+              Write-Host "Skipping $crate $env:PACKAGE_VERSION (already published on crates.io)"
+            }
+            elseif ($status -eq '404') {
+              $toPublish += $crate
+            }
+            else {
+              throw "Unexpected HTTP $status from crates.io when checking $crate $env:PACKAGE_VERSION."
+            }
+          }
+
+          if ($toPublish.Count -eq 0) {
+            Write-Host "All crates are already published at $env:PACKAGE_VERSION on crates.io."
+            return
+          }
+
+          $cargoArgs = @('publish', '--manifest-path', 'rust/Cargo.toml')
+          foreach ($crate in $toPublish) {
+            $cargoArgs += @('-p', $crate)
+          }
+
+          cargo @cargoArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo publish failed with exit code $LASTEXITCODE."
+          }

@@ -4,6 +4,7 @@ version = "0.15.0"
 edition = "2024"
 description = "Windows-only native COM bridge for Pinget backed by pinget-core."
 license = "MIT"
+publish = false
 
 [lib]
 crate-type = ["cdylib"]

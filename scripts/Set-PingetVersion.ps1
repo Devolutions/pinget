@@ -1,14 +1,28 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidatePattern('^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$')]
-    [string]$Version
+    [ValidatePattern('^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$')]
+    [string]$Version,
+
+    # Verify that every version target already matches -Version without changing files.
+    [switch]$Check,
+
+    # Skip the semantic versioning gate against the previous release (scripts\check-semver.ps1).
+    [switch]$SkipSemverCheck
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+
+if ($Version.StartsWith('v')) {
+    $Version = $Version.Substring(1)
+}
+
+if (-not $Check -and -not $SkipSemverCheck) {
+    & (Join-Path $PSScriptRoot 'check-semver.ps1') -Version $Version
+}
 
 function Set-VersionInFile {
     param(
@@ -21,7 +35,7 @@ function Set-VersionInFile {
         [int]$ExpectedMatches = 1
     )
 
-    $path = Join-Path $repoRoot $RelativePath
+    $path = Join-Path $repoRoot ($RelativePath -replace '[\\/]', [System.IO.Path]::DirectorySeparatorChar)
     if (-not (Test-Path -Path $path)) {
         throw "Version target not found: $RelativePath"
     }
@@ -41,8 +55,21 @@ function Set-VersionInFile {
         },
         [System.Text.RegularExpressions.RegexOptions]::Multiline)
 
-    [System.IO.File]::WriteAllText($path, $updated, [System.Text.UTF8Encoding]::new($false))
-    Write-Host "Updated $RelativePath"
+    if ($Check) {
+        if ($updated -ne $content) {
+            throw "Version in $RelativePath does not match $Version."
+        }
+        Write-Host "Verified $RelativePath"
+        return
+    }
+
+    if ($updated -ne $content) {
+        [System.IO.File]::WriteAllText($path, $updated, [System.Text.UTF8Encoding]::new($false))
+        Write-Host "Updated $RelativePath"
+    }
+    else {
+        Write-Host "Already set in $RelativePath"
+    }
 }
 
 Set-VersionInFile `
@@ -118,3 +145,10 @@ Set-VersionInFile `
     -RelativePath 'nuget\Devolutions.Pinget.Cli.DotNet\Devolutions.Pinget.Cli.DotNet.csproj' `
     -Pattern '^(    <Version>)[^<]+(</Version>)' `
     -Replacement { param($match) "$($match.Groups[1].Value)$Version$($match.Groups[2].Value)" }
+
+if ($Check) {
+    Write-Host "Version $Version is consistent"
+}
+else {
+    Write-Host "Version set to $Version"
+}
