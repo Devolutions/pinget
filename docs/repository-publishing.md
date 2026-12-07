@@ -22,11 +22,11 @@ URLs; the build does not download or execute them.
 - Built-in code signing and verification are bundled in-process — no external
   tool installation is required for portable signing (PFX, portable certificate
   store, Azure Key Vault, or Azure Artifact Signing) or verification:
-  - C# uses `Devolutions.Psign.Signing` `0.10.0` for signing (in
-    `Devolutions.Pinget.Publisher`) and `Devolutions.Psign.Core` `0.10.0` for
+  - C# uses `Devolutions.Psign.Signing` `0.11.0` for signing (in
+    `Devolutions.Pinget.Publisher`) and `Devolutions.Psign.Core` `0.11.0` for
     verification.
-  - Rust uses `psign-signing` `0.10.0` for signing (in `pinget-publisher`) and
-    `psign-core` `0.10.0` for verification.
+  - Rust uses `psign-signing` `0.11.0` for signing (in `pinget-publisher`) and
+    `psign-core` `0.11.0` for verification.
   - `repository doctor` reports both built-in signing and signature
     verification as available without installing `psign-tool`. The legacy
     `--psign-tool` option is accepted but ignored.

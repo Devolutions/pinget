@@ -6,10 +6,10 @@ using Devolutions.Psign.Signing.Portable;
 
 namespace Pinget.Publisher;
 
-/// <summary>Signs MSIX-family packages in-process using Devolutions.Psign.Signing 0.10.0.</summary>
+/// <summary>Signs MSIX-family packages in-process using Devolutions.Psign.Signing.</summary>
 internal static class PsignSigner
 {
-    public const string BackendName = "Devolutions.Psign.Signing 0.10.0";
+    public const string BackendName = "Devolutions.Psign.Signing 0.11.0";
 
     private static readonly string[] AllowedMsixExtensions = [".msix", ".appx", ".msixbundle", ".appxbundle"];
 

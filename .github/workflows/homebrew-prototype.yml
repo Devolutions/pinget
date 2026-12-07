@@ -56,7 +56,7 @@ jobs:
           dotnet build dotnet/src/Devolutions.Pinget.Cli/Devolutions.Pinget.Cli.csproj -c Release
           dotnet test dotnet/src/Devolutions.Pinget.Core.Tests/Devolutions.Pinget.Core.Tests.csproj -c Release --filter 'FullyQualifiedName~Homebrew'
           dotnet test dotnet/src/Devolutions.Pinget.Publisher.Tests/Devolutions.Pinget.Publisher.Tests.csproj -c Release --filter 'FullyQualifiedName~Homebrew'
-          dotnet tool install Devolutions.Psign.Tool --version 0.8.5 --tool-path "$RUNNER_TEMP/psign-homebrew"
+          dotnet tool install Devolutions.Psign.Tool --version 0.11.0 --tool-path "$RUNNER_TEMP/psign-homebrew"
           psign="$RUNNER_TEMP/psign-homebrew/psign-tool"
           if [ "$RUNNER_OS" = Windows ]; then
             # Windows gets a psign-tool.cmd shim; use the packaged native executable directly.

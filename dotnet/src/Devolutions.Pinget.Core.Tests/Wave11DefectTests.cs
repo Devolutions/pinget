@@ -619,7 +619,7 @@ public class Wave11DefectTests
             Assert.True(signDoc.RootElement.GetProperty("signed").GetBoolean());
             Assert.Equal("sha384", signDoc.RootElement.GetProperty("digestAlgorithm").GetString());
             Assert.False(signDoc.RootElement.GetProperty("timestamped").GetBoolean());
-            Assert.Equal("Devolutions.Psign.Signing 0.10.0", signDoc.RootElement.GetProperty("signingBackend").GetString());
+            Assert.Equal("Devolutions.Psign.Signing 0.11.0", signDoc.RootElement.GetProperty("signingBackend").GetString());
 
             // Both positional and --msix rejected.
             var bothRun = RunCli("repository", "sign", msixPath, "--msix", msixPath, "--f", pfxPath);
