@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.2](https://github.com/Devolutions/pinget/compare/pinget-core-v0.15.1...pinget-core-v0.15.2) - 2026-12-07
+
+### Other
+
+- Fix ambiguous installed package correlation ([#84](https://github.com/Devolutions/pinget/pull/84))
+- Preserve raw installer override and manifest switches ([#83](https://github.com/Devolutions/pinget/pull/83))
+- Enable post-quantum TLS preference ([#82](https://github.com/Devolutions/pinget/pull/82))
+- Add GitHub release mirror support ([#78](https://github.com/Devolutions/pinget/pull/78))
+
 ## [0.15.1](https://github.com/Devolutions/pinget/compare/pinget-core-v0.15.0...pinget-core-v0.15.1) - 2026-12-04
 
 ### Other
