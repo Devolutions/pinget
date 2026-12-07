@@ -21,7 +21,9 @@ flate2 = "1.1.9"
 # those, but fancy-regex's backtracking engine does. Performance is fine for
 # the one-shot normalize call per installed package.
 fancy-regex = "0.16"
-reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "query", "rustls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "query", "rustls"] }
+# Reqwest disables rustls defaults, so enable its post-quantum preference explicitly.
+rustls = { version = "0.23.48", default-features = false, features = ["prefer-post-quantum"] }
 pollster = "0.4.0"
 psign-core.workspace = true
 quick-xml = "0.38"
