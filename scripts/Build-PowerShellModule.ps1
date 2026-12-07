@@ -197,7 +197,7 @@ Copy-Item -Path (Join-Path $moduleFilesRoot '*') -Destination $moduleRoot -Recur
 $coreModuleRoot = Join-Path $moduleRoot "Core\$Framework"
 New-Item -Path $coreModuleRoot -ItemType Directory -Force | Out-Null
 Copy-Item -Path (Join-Path $coreBuildOutput '*') -Destination $coreModuleRoot -Recurse -Force
-Get-ChildItem -Path $coreModuleRoot -Include '*.psd1', '*.psm1', 'Format.ps1xml' -Recurse |
+Get-ChildItem -Path $coreModuleRoot -Include '*.psd1', '*.psm1', 'Format.ps1xml', 'System.Management.Automation.dll' -Recurse |
     Remove-Item -Force
 Remove-UnusedRuntimeAssets -Root $coreModuleRoot -RuntimeIdentifiersToKeep $coreRuntimeIdentifiersToKeep
 
@@ -205,7 +205,7 @@ if (-not $SkipWindowsPowerShell) {
     $desktopModuleRoot = Join-Path $moduleRoot "Desktop\$DesktopFramework"
     New-Item -Path $desktopModuleRoot -ItemType Directory -Force | Out-Null
     Copy-Item -Path (Join-Path $desktopBuildOutput '*') -Destination $desktopModuleRoot -Recurse -Force
-    Get-ChildItem -Path $desktopModuleRoot -Include '*.psd1', '*.psm1', 'Format.ps1xml' -Recurse |
+    Get-ChildItem -Path $desktopModuleRoot -Include '*.psd1', '*.psm1', 'Format.ps1xml', 'System.Management.Automation.dll' -Recurse |
         Remove-Item -Force
     Remove-UnusedRuntimeAssets -Root $desktopModuleRoot -RuntimeIdentifiersToKeep $desktopRuntimeIdentifiersToKeep
 

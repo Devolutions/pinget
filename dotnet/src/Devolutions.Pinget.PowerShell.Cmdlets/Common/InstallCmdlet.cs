@@ -7,6 +7,7 @@ namespace Devolutions.Pinget.PowerShell.Cmdlets.Common;
 public abstract class InstallCmdlet : InstallerSelectionCmdlet
 {
     private string? _location;
+    private string? _log;
 
     [Parameter(ValueFromPipelineByPropertyName = true)]
     public PSPackageInstallMode Mode { get; set; } = PSPackageInstallMode.Default;
@@ -21,22 +22,15 @@ public abstract class InstallCmdlet : InstallerSelectionCmdlet
     public string? Location
     {
         get => _location;
-        set
-        {
-            if (string.IsNullOrWhiteSpace(value))
-            {
-                _location = value;
-                return;
-            }
-
-            _location = Path.IsPathRooted(value)
-                ? value
-                : Path.Combine(SessionState.Path.CurrentFileSystemLocation.Path, value);
-        }
+        set => _location = ResolvePowerShellPath(value);
     }
 
     [Parameter(ValueFromPipelineByPropertyName = true)]
-    public string? Log { get; set; }
+    public string? Log
+    {
+        get => _log;
+        set => _log = ResolvePowerShellPath(value);
+    }
 
     [Parameter(ValueFromPipelineByPropertyName = true)]
     public SwitchParameter Force { get; set; }

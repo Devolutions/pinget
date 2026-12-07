@@ -81,6 +81,14 @@ public class Wave22DefectTests
 
         var download = PingetClient.BuildDownloadRequest(new PackageQuery { Id = "Contoso.Tool" }, false, false);
         Assert.True(download.AcceptPackageAgreements);
+
+        var repair = PingetClient.BuildRepairRequest(
+            new PackageQuery { Id = "Contoso.Tool" },
+            false,
+            false,
+            null,
+            PSPackageRepairMode.Default);
+        Assert.True(repair.AcceptPackageAgreements);
     }
 
     // ── R22-6: Get-PingetPackage carries package family names and product codes on PowerShell 7 too ──

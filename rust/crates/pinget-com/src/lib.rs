@@ -10,7 +10,7 @@ use std::{ptr, slice};
 use anyhow::{Context, Result};
 use pinget_core::{
     InstallRequest, InstallerMode, ListQuery, PackageQuery, PinType, RepairRequest, Repository, SourceKind,
-    UninstallRequest,
+    SourceSigningPinOptions, UninstallRequest,
 };
 use serde_json::{Value as JsonValue, json};
 use windows_sys::Win32::Foundation::{
@@ -107,6 +107,7 @@ struct PackageManagerVTable {
     uninstall_json: unsafe extern "system" fn(*mut PackageManagerObject, BSTR, *mut BSTR) -> HRESULT,
     repair_json: unsafe extern "system" fn(*mut PackageManagerObject, BSTR, *mut BSTR) -> HRESULT,
     get_last_error: unsafe extern "system" fn(*mut PackageManagerObject, *mut BSTR) -> HRESULT,
+    add_source_json: unsafe extern "system" fn(*mut PackageManagerObject, BSTR) -> HRESULT,
 }
 
 #[repr(C)]
@@ -203,6 +204,7 @@ static PACKAGE_MANAGER_VTBL: PackageManagerVTable = PackageManagerVTable {
     uninstall_json: package_manager_uninstall_json,
     repair_json: package_manager_repair_json,
     get_last_error: package_manager_get_last_error,
+    add_source_json: package_manager_add_source_json,
 };
 
 static CLASS_FACTORY_VTBL: ClassFactoryVTable = ClassFactoryVTable {
@@ -295,6 +297,10 @@ unsafe extern "system" fn package_manager_list_sources_json(
                     "argument": source.arg,
                     "type": source_kind_name(source.kind),
                     "trustLevel": source.trust_level,
+                    "publisher": source.publisher,
+                    "trustedCa": source.trusted_ca,
+                    "certThumbprints": source.cert_thumbprints,
+                    "artifactSigningPublisherIds": source.artifact_signing_publisher_ids,
                     "explicit": source.explicit,
                     "priority": source.priority,
                     "identifier": source.identifier,
@@ -649,6 +655,52 @@ unsafe extern "system" fn package_manager_repair_json(
     })
 }
 
+unsafe extern "system" fn package_manager_add_source_json(this: *mut PackageManagerObject, request: BSTR) -> HRESULT {
+    with_repository_mut(this, |repository| {
+        let request = json_from_bstr(request)?;
+        let name =
+            required_json_string(&request, &["name"]).map_err(|_| invalid_argument("A source name is required."))?;
+        let argument = required_json_string(&request, &["argument", "arg"])
+            .map_err(|_| invalid_argument("A source argument is required."))?;
+        let source_type = optional_json_string(&request, &["type", "sourceType", "source_type"]);
+        let trust_level = optional_json_string(&request, &["trustLevel", "trust_level"]);
+        let explicit = optional_json_bool(&request, &["explicit", "explicitSource"]).unwrap_or(false);
+        let priority = optional_json_i32(&request, &["priority"]).unwrap_or(0);
+        let source_kind = parse_source_kind(source_type.as_deref()).ok_or_else(|| {
+            invalid_argument(format!(
+                "Unsupported source type: {}",
+                source_type.as_deref().unwrap_or_default()
+            ))
+        })?;
+
+        let signing_pins = SourceSigningPinOptions {
+            publisher: optional_json_string(&request, &["publisher"]),
+            trusted_ca: optional_json_string_array(&request, &["trustedCa", "trusted_ca"])
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            cert_thumbprints: optional_json_string_array(&request, &["certThumbprints", "cert_thumbprints"]),
+            artifact_signing_publisher_ids: optional_json_string_array(
+                &request,
+                &["artifactSigningPublisherIds", "artifact_signing_publisher_ids"],
+            ),
+            auto_pin: optional_json_bool(&request, &["autoPin", "auto_pin"]).unwrap_or(false),
+        };
+        let signing_pins_ref = signing_pins.has_any().then_some(&signing_pins);
+
+        repository.add_source_with_signing_pins(
+            name,
+            argument,
+            source_kind,
+            trust_level.as_deref(),
+            explicit,
+            priority,
+            signing_pins_ref,
+        )?;
+        Ok(())
+    })
+}
+
 unsafe extern "system" fn package_manager_get_last_error(this: *mut PackageManagerObject, value: *mut BSTR) -> HRESULT {
     if this.is_null() {
         return E_POINTER;
@@ -886,6 +938,11 @@ fn parse_source_kind(value: Option<&str>) -> Option<SourceKind> {
             Some(SourceKind::Rest)
         }
         Some(value)
+            if value.eq_ignore_ascii_case("homebrew") || value.eq_ignore_ascii_case("Pinget.PreIndexed.Homebrew") =>
+        {
+            Some(SourceKind::HomebrewPreIndexed)
+        }
+        Some(value)
             if value.eq_ignore_ascii_case("preindexed")
                 || value.eq_ignore_ascii_case("pre-indexed")
                 || value.eq_ignore_ascii_case("Microsoft.PreIndexed.Package") =>
@@ -1088,6 +1145,29 @@ fn optional_json_usize(value: &JsonValue, names: &[&str]) -> Option<usize> {
         .iter()
         .find_map(|name| value.get(*name).and_then(JsonValue::as_u64))
         .and_then(|value| usize::try_from(value).ok())
+}
+
+fn optional_json_i32(value: &JsonValue, names: &[&str]) -> Option<i32> {
+    names
+        .iter()
+        .find_map(|name| value.get(*name).and_then(JsonValue::as_i64))
+        .and_then(|value| i32::try_from(value).ok())
+}
+
+fn optional_json_string_array(value: &JsonValue, names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .find_map(|name| value.get(*name).and_then(JsonValue::as_array))
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn nested_json<'a>(value: &'a JsonValue, names: &[&str]) -> Option<&'a JsonValue> {

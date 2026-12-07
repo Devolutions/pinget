@@ -9,6 +9,8 @@ namespace Devolutions.Pinget.PowerShell.Cmdlets.Cmdlets;
 [OutputType(typeof(PSUninstallResult))]
 public sealed class UninstallPackageCmdlet : PackageCmdlet
 {
+    private string? _log;
+
     [Parameter(ValueFromPipelineByPropertyName = true)]
     public PSPackageUninstallMode Mode { get; set; } = PSPackageUninstallMode.Default;
 
@@ -16,7 +18,11 @@ public sealed class UninstallPackageCmdlet : PackageCmdlet
     public SwitchParameter Force { get; set; }
 
     [Parameter(ValueFromPipelineByPropertyName = true)]
-    public string? Log { get; set; }
+    public string? Log
+    {
+        get => _log;
+        set => _log = ResolvePowerShellPath(value);
+    }
 
     protected override void ProcessRecord()
     {

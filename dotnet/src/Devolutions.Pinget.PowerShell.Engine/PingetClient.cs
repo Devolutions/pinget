@@ -188,7 +188,7 @@ public sealed class PingetClient : IDisposable
         var request = BuildDownloadRequest(
             BuildTargetQuery(inputObject, id, name, moniker, source, query, matchOption) with
             {
-                Version = version ?? GetCatalogVersion(inputObject),
+                Version = Normalize(version) ?? GetCatalogVersion(inputObject),
                 Locale = locale,
                 InstallerArchitecture = architecture == PSProcessorArchitecture.Default ? null : architecture.ToString(),
                 InstallerType = installerType == PSPackageInstallerType.Default ? null : installerType.ToString(),
@@ -317,7 +317,7 @@ public sealed class PingetClient : IDisposable
         var request = BuildInstallRequest(
             BuildTargetQuery(inputObject, id, name, moniker, source, query, matchOption) with
             {
-                Version = version ?? GetCatalogVersion(inputObject),
+                Version = Normalize(version) ?? GetCatalogVersion(inputObject),
                 Locale = locale,
                 InstallerArchitecture = architecture == PSProcessorArchitecture.Default ? null : architecture.ToString(),
                 InstallerType = installerType == PSPackageInstallerType.Default ? null : installerType.ToString(),
@@ -353,7 +353,7 @@ public sealed class PingetClient : IDisposable
         {
             Query = BuildTargetQuery(inputObject, id, name, moniker, source, query, matchOption) with
             {
-                Version = version ?? GetInstalledVersion(inputObject),
+                Version = Normalize(version) ?? GetInstalledVersion(inputObject),
             },
             Force = force,
             LogPath = Normalize(log),
@@ -446,17 +446,15 @@ public sealed class PingetClient : IDisposable
         PSPackageFieldMatchOption matchOption = PSPackageFieldMatchOption.EqualsCaseInsensitive)
     {
         var warnings = new List<string>();
-        var request = new RepairRequest
-        {
-            Query = BuildTargetQuery(inputObject, id, name, moniker, source, query, matchOption) with
+        var request = BuildRepairRequest(
+            BuildTargetQuery(inputObject, id, name, moniker, source, query, matchOption) with
             {
                 Version = Normalize(version) ?? GetInstalledVersion(inputObject),
             },
-            IgnoreSecurityHash = allowHashMismatch,
-            Force = force,
-            LogPath = Normalize(log),
-            Mode = ToInstallerMode(mode),
-        };
+            allowHashMismatch,
+            force,
+            log,
+            mode);
 
         var result = _repository.Repair(request);
         var repairedVersion = Normalize(version) ?? GetInstalledVersion(inputObject) ?? result.Version;
@@ -597,6 +595,22 @@ public sealed class PingetClient : IDisposable
         // WinGet's DownloadOptions accept package agreements by default.
         AcceptPackageAgreements = true,
     };
+
+    internal static RepairRequest BuildRepairRequest(
+        PackageQuery query,
+        bool allowHashMismatch,
+        bool force,
+        string? log,
+        PSPackageRepairMode mode) => new()
+        {
+            Query = query,
+            IgnoreSecurityHash = allowHashMismatch,
+            Force = force,
+            LogPath = Normalize(log),
+            Mode = ToInstallerMode(mode),
+            // WinGet's RepairOptions accept package agreements by default and the cmdlets have no switch for it.
+            AcceptPackageAgreements = true,
+        };
 
     internal static PSFoundCatalogPackage ToPsFoundPackage(SearchMatch match) => new(
         match.Id,

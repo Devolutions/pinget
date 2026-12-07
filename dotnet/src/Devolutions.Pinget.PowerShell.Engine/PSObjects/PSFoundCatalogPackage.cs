@@ -20,7 +20,7 @@ public sealed class PSFoundCatalogPackage : PSCatalogPackage
 
         return
         [
-            new PSPackageVersionInfo(version, id, name, null, channel, [], []),
+            new PSPackageVersionInfo(version!, id, name, null, channel, [], []),
         ];
     }
 }

@@ -9,8 +9,14 @@ namespace Devolutions.Pinget.PowerShell.Cmdlets.Cmdlets;
 [OutputType(typeof(PSDownloadResult))]
 public sealed class ExportPackageCmdlet : InstallerSelectionCmdlet
 {
+    private string? _downloadDirectory;
+
     [Parameter(ValueFromPipelineByPropertyName = true)]
-    public string? DownloadDirectory { get; set; }
+    public string? DownloadDirectory
+    {
+        get => _downloadDirectory;
+        set => _downloadDirectory = ResolvePowerShellPath(value);
+    }
 
     [Parameter(ValueFromPipelineByPropertyName = true)]
     public SwitchParameter SkipMicrosoftStoreLicense { get; set; }
