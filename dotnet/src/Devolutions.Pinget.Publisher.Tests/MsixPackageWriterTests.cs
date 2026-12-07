@@ -159,7 +159,7 @@ public sealed class MsixPackageWriterTests
         var result = PublisherPackaging.Doctor("nonexistent-psign-tool");
         Assert.True(result.SignedPublishAvailable);
         Assert.Null(result.PsignToolPath);
-        Assert.Equal("Devolutions.Psign.Core 0.10.0", result.SignatureVerificationBackend);
+        Assert.Equal("Devolutions.Psign.Core 0.11.0", result.SignatureVerificationBackend);
     }
 
     [Fact]

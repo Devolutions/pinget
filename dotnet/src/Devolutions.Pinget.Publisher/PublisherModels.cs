@@ -31,9 +31,9 @@ public sealed record PublisherDoctorResult(
     /// <summary>Signature verification is bundled; no external psign-tool installation is needed.</summary>
     public bool SignedPublishAvailable => true;
 
-    public string SignatureVerificationBackend => "Devolutions.Psign.Core 0.10.0";
+    public string SignatureVerificationBackend => "Devolutions.Psign.Core 0.11.0";
 
-    public string CodeSigningBackend => "Devolutions.Psign.Signing 0.10.0";
+    public string CodeSigningBackend => PsignSigner.BackendName;
 
     public bool BuiltInSigningAvailable => true;
 }

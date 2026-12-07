@@ -228,7 +228,7 @@ public sealed class BuiltInSigningTests
                 ArtifactSigningAccountName: "acct",
                 ArtifactSigningProfileName: "prof",
                 ArtifactSigningApiVersion: "   "))).Message);
-        // Valid 0.10.0 workload-identity & custom Artifact Signing options pass option validation.
+        // Valid workload-identity and custom Artifact Signing options pass option validation.
         PsignSigner.ValidateOptions(new PublisherSigningOptions(
             AzureKeyVaultUrl: "https://vault.vault.azure.net",
             AzureKeyVaultCertificate: "cert",
@@ -255,7 +255,7 @@ public sealed class BuiltInSigningTests
         Assert.Equal(msixPath, signResult.MsixPath);
         Assert.Equal("sha512", signResult.DigestAlgorithm);
         Assert.False(signResult.Timestamped);
-        Assert.Equal("Devolutions.Psign.Signing 0.10.0", signResult.SigningBackend);
+        Assert.Equal("Devolutions.Psign.Signing 0.11.0", signResult.SigningBackend);
         Assert.DoesNotContain(Directory.GetFiles(temp.Path), f => Path.GetFileName(f).StartsWith(".pinget-sign-", StringComparison.Ordinal));
 
         PsignTool.Verify(msixPath, PublisherDn, [certPath], SignaturePolicy.NewlySigned);
@@ -296,7 +296,7 @@ public sealed class BuiltInSigningTests
     {
         var doctor = PublisherPackaging.Doctor();
         Assert.True(doctor.BuiltInSigningAvailable);
-        Assert.Equal("Devolutions.Psign.Signing 0.10.0", doctor.CodeSigningBackend);
+        Assert.Equal("Devolutions.Psign.Signing 0.11.0", doctor.CodeSigningBackend);
     }
 
     private static (string State, string BuildId) BuildSampleWorkspace(string root)
