@@ -6312,8 +6312,9 @@ fn lookup_installed_normalized_identity(
 }
 
 /// The only catalog package matching `(norm_name, norm_publisher)` whose name
-/// carries the same qualifier. A name without a qualifier proves nothing,
-/// because prereleases can register the plain product name too.
+/// carries the same qualifier and does not name another architecture. A name
+/// without a qualifier proves nothing, because prereleases can register the
+/// plain product name too.
 fn lookup_qualified_name_identity(
     connection: &Connection,
     normalized_name: &name_normalization::NormalizedName,
@@ -6334,8 +6335,13 @@ fn lookup_qualified_name_identity(
         ],
         |row| Ok((row_i64(row, 0)?, row_string(row, 1)?)),
     )?;
-    candidates
-        .retain(|(_, name)| name_normalization::normalize_name(name).qualified_name == normalized_name.qualified_name);
+    candidates.retain(|(_, name)| {
+        let candidate = name_normalization::normalize_name(name);
+        candidate.qualified_name == normalized_name.qualified_name
+            && (candidate.architecture == name_normalization::Architecture::Unknown
+                || normalized_name.architecture == name_normalization::Architecture::Unknown
+                || candidate.architecture == normalized_name.architecture)
+    });
     Ok(match candidates.as_slice() {
         [(rowid, _)] => Some(*rowid),
         _ => None,

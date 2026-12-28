@@ -5334,8 +5334,9 @@ public class Repository : IDisposable
     }
 
     /// <summary>
-    /// The only catalog package matching (norm_name, norm_publisher) whose name carries the same qualifier. A name
-    /// without a qualifier proves nothing, because prereleases can register the plain product name too.
+    /// The only catalog package matching (norm_name, norm_publisher) whose name carries the same qualifier and does
+    /// not name another architecture. A name without a qualifier proves nothing, because prereleases can register the
+    /// plain product name too.
     /// </summary>
     private static long? LookupQualifiedNameIdentity(
         Microsoft.Data.Sqlite.SqliteConnection conn, NameNormalization.NormalizedName normalizedName, string normPublisher)
@@ -5353,7 +5354,11 @@ public class Repository : IDisposable
         long? match = null;
         while (reader.Read())
         {
-            if (NameNormalization.NormalizeName(reader.GetString(1)).QualifiedName != normalizedName.QualifiedName) continue;
+            var candidate = NameNormalization.NormalizeName(reader.GetString(1));
+            if (candidate.QualifiedName != normalizedName.QualifiedName) continue;
+            if (candidate.Architecture != NameNormalization.Architecture.Unknown &&
+                normalizedName.Architecture != NameNormalization.Architecture.Unknown &&
+                candidate.Architecture != normalizedName.Architecture) continue;
             if (match is not null) return null;
             match = reader.GetInt64(0);
         }
