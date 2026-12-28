@@ -119,6 +119,41 @@ fn normalized_identity_prefers_architecture_qualified_name() {
 }
 
 #[test]
+fn normalized_identity_tells_packages_apart_by_qualifier() {
+    let connection = memory_db(
+        "CREATE TABLE packages (rowid INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE norm_names2 (norm_name TEXT, package INT64);
+         CREATE TABLE norm_publishers2 (norm_publisher TEXT, package INT64);
+         INSERT INTO packages VALUES (100, 'Mozilla Firefox (en-US)'), (200, 'Mozilla Firefox (de)'),
+                                     (300, 'Mozilla Firefox (pt-BR)'), (400, 'Mozilla Firefox ESR (de)'),
+                                     (500, 'Mozilla Firefox ESR (fr)'), (600, 'Vivaldi'), (700, 'Vivaldi (Snapshot)'),
+                                     (800, 'Contoso Tool 2.0 (x64)'), (900, 'Contoso Tool 1.0 (x86)');
+         INSERT INTO norm_names2 VALUES ('mozillafirefox', 100), ('mozillafirefox(X64)', 100), ('mozillafirefox', 200),
+                                        ('mozillafirefox', 300), ('mozillafirefoxesr', 400), ('mozillafirefoxesr', 500),
+                                        ('vivaldi', 600), ('vivaldi', 700), ('contosotool', 800),
+                                        ('contosotool(X64)', 800), ('contosotool', 900), ('contosotool(X86)', 900);
+         INSERT INTO norm_publishers2 VALUES ('mozilla', 100), ('mozilla', 200), ('mozilla', 300), ('mozilla', 400),
+                                             ('mozilla', 500), ('vivaldi', 600), ('vivaldi', 700),
+                                             ('contoso', 800), ('contoso', 900);",
+    );
+    for (name, publisher, expected) in [
+        ("Mozilla Firefox (x64 de)", "mozilla", Some(200)),
+        ("Mozilla Firefox (arm64 de)", "mozilla", Some(200)),
+        ("Mozilla Firefox (x86 pt-BR)", "mozilla", Some(300)),
+        ("Mozilla Firefox (x64 en-US)", "mozilla", Some(100)),
+        ("Mozilla Firefox ESR (x64 de)", "mozilla", Some(400)),
+        ("Vivaldi", "vivaldi", None),
+        ("Contoso Tool 1.0 (x64)", "contoso", Some(800)),
+    ] {
+        assert_eq!(
+            lookup_installed_normalized_identity(&connection, &normalize_name(name), publisher).expect("query"),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn normalized_identity_falls_back_to_plain_name_without_architecture_rows() {
     let connection = memory_db(
         "CREATE TABLE norm_names2 (norm_name TEXT, package INT64);\n\

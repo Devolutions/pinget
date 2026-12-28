@@ -5313,10 +5313,16 @@ public class Repository : IDisposable
     /// architecture-qualified name it stores for ARP DisplayNames (<c>foo(X64)</c>), and only when that finds
     /// nothing for the plain name. This tells "Foo (x64)" apart from "Foo (x86)" packages whose plain normalized
     /// names collide.
+    /// Before that, a qualifier in the DisplayName picks between packages that share a normalized name:
+    /// "Mozilla Firefox (x64 de)" is "Mozilla Firefox (de)", although only the en-US package is indexed as
+    /// <c>mozillafirefox(X64)</c>.
     /// </summary>
     private static long? LookupInstalledNormalizedIdentity(
         Microsoft.Data.Sqlite.SqliteConnection conn, NameNormalization.NormalizedName normalizedName, string normPublisher)
     {
+        if (LookupQualifiedNameIdentity(conn, normalizedName, normPublisher) is { } qualified)
+            return qualified;
+
         if (NameNormalization.NormalizedNameSuffix(normalizedName.Architecture) is { } suffix)
         {
             var rows = LookupNormalizedIdentityRows(conn, normalizedName.Name + suffix, normPublisher);
@@ -5325,6 +5331,38 @@ public class Repository : IDisposable
         }
 
         return LookupUniqueNormalizedIdentity(conn, normalizedName.Name, normPublisher);
+    }
+
+    /// <summary>
+    /// The only catalog package matching (norm_name, norm_publisher) whose name carries the same qualifier and does
+    /// not name another architecture. A name without a qualifier proves nothing, because prereleases can register the
+    /// plain product name too.
+    /// </summary>
+    private static long? LookupQualifiedNameIdentity(
+        Microsoft.Data.Sqlite.SqliteConnection conn, NameNormalization.NormalizedName normalizedName, string normPublisher)
+    {
+        if (normalizedName.QualifiedName == normalizedName.Name) return null;
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            SELECT DISTINCT n.package, pkg.name FROM norm_names2 n
+            JOIN packages pkg ON pkg.rowid = n.package
+            WHERE n.norm_name = @name
+            AND EXISTS (SELECT 1 FROM norm_publishers2 p WHERE p.package = n.package AND p.norm_publisher = @pub)";
+        cmd.Parameters.AddWithValue("@name", normalizedName.Name);
+        cmd.Parameters.AddWithValue("@pub", normPublisher);
+        using var reader = cmd.ExecuteReader();
+        long? match = null;
+        while (reader.Read())
+        {
+            var candidate = NameNormalization.NormalizeName(reader.GetString(1));
+            if (candidate.QualifiedName != normalizedName.QualifiedName) continue;
+            if (candidate.Architecture != NameNormalization.Architecture.Unknown &&
+                normalizedName.Architecture != NameNormalization.Architecture.Unknown &&
+                candidate.Architecture != normalizedName.Architecture) continue;
+            if (match is not null) return null;
+            match = reader.GetInt64(0);
+        }
+        return match;
     }
 
     /// <summary>Up to two distinct catalog packages matching (norm_name, norm_publisher).</summary>
