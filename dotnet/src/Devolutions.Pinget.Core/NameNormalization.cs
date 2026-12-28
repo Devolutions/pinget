@@ -26,7 +26,11 @@ internal static partial class NameNormalization
         Arm64,
     }
 
-    internal readonly record struct NormalizedName(string Name, Architecture Architecture, string Locale);
+    /// <summary>
+    /// <c>QualifiedName</c> keeps what <c>Name</c> strips, except the architecture: "Foo (x64 de)" and "Foo (de)"
+    /// both give "foode". It is not a value the catalog stores.
+    /// </summary>
+    internal readonly record struct NormalizedName(string Name, string QualifiedName, Architecture Architecture, string Locale);
 
     /// <summary>
     /// Normalizes an ARP DisplayName the same way winget's NameNormalizer
@@ -44,10 +48,11 @@ internal static partial class NameNormalization
         // so the catalog stores these lowercase too.
         if (SapPackage().IsMatch(name))
         {
-            return new NormalizedName(FoldCase(name), Architecture.Unknown, string.Empty);
+            return new NormalizedName(FoldCase(name), FoldCase(name), Architecture.Unknown, string.Empty);
         }
 
         var architecture = RemoveArchitecture(ref name);
+        var qualifiedName = FoldCase(NonLettersAndDigits().Replace(name, string.Empty));
         var locale = RemoveLocale(ref name);
 
         // Preserve KB numbers from within parens before the bracket strippers
@@ -61,7 +66,7 @@ internal static partial class NameNormalization
         name = string.Concat(tokens);
         name = NonLettersAndDigits().Replace(name, string.Empty);
 
-        return new NormalizedName(FoldCase(name), architecture, locale.ToLowerInvariant());
+        return new NormalizedName(FoldCase(name), qualifiedName, architecture, locale.ToLowerInvariant());
     }
 
     /// <summary>

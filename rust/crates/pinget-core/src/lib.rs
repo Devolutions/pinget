@@ -6289,11 +6289,18 @@ fn lookup_unique_normalized_identity(
 /// (`foo(X64)`), and only when that finds nothing for the plain name. This
 /// tells `Foo (x64)` apart from `Foo (x86)` packages whose plain normalized
 /// names collide.
+///
+/// Before that, a qualifier in the DisplayName picks between packages that share
+/// a normalized name: `Mozilla Firefox (x64 de)` is `Mozilla Firefox (de)`,
+/// although only the en-US package is indexed as `mozillafirefox(X64)`.
 fn lookup_installed_normalized_identity(
     connection: &Connection,
     normalized_name: &name_normalization::NormalizedName,
     norm_publisher: &str,
 ) -> Result<Option<i64>> {
+    if let Some(rowid) = lookup_qualified_name_identity(connection, normalized_name, norm_publisher)? {
+        return Ok(Some(rowid));
+    }
     if let Some(suffix) = normalized_name.architecture.normalized_name_suffix() {
         let qualified = format!("{}{suffix}", normalized_name.name);
         let rows = lookup_normalized_identity_rows(connection, &qualified, norm_publisher)?;
@@ -6302,6 +6309,37 @@ fn lookup_installed_normalized_identity(
         }
     }
     lookup_unique_normalized_identity(connection, &normalized_name.name, norm_publisher)
+}
+
+/// The only catalog package matching `(norm_name, norm_publisher)` whose name
+/// carries the same qualifier. A name without a qualifier proves nothing,
+/// because prereleases can register the plain product name too.
+fn lookup_qualified_name_identity(
+    connection: &Connection,
+    normalized_name: &name_normalization::NormalizedName,
+    norm_publisher: &str,
+) -> Result<Option<i64>> {
+    if normalized_name.qualified_name == normalized_name.name {
+        return Ok(None);
+    }
+    let mut candidates = query_rows(
+        connection,
+        "SELECT DISTINCT n.package, pkg.name FROM norm_names2 n \
+         JOIN packages pkg ON pkg.rowid = n.package \
+         WHERE n.norm_name = ?1 \
+         AND EXISTS (SELECT 1 FROM norm_publishers2 p WHERE p.package = n.package AND p.norm_publisher = ?2)",
+        vec![
+            SqlValue::Text(normalized_name.name.clone()),
+            SqlValue::Text(norm_publisher.to_owned()),
+        ],
+        |row| Ok((row_i64(row, 0)?, row_string(row, 1)?)),
+    )?;
+    candidates
+        .retain(|(_, name)| name_normalization::normalize_name(name).qualified_name == normalized_name.qualified_name);
+    Ok(match candidates.as_slice() {
+        [(rowid, _)] => Some(*rowid),
+        _ => None,
+    })
 }
 
 /// Up to two distinct catalog packages matching `(norm_name, norm_publisher)`.

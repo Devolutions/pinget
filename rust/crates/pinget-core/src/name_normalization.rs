@@ -31,6 +31,9 @@ use fancy_regex::Regex;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct NormalizedName {
     pub(crate) name: String,
+    /// Keeps what `name` strips, except the architecture: `Foo (x64 de)` and
+    /// `Foo (de)` both give `foode`. It is not a value the catalog stores.
+    pub(crate) qualified_name: String,
     pub(crate) architecture: Architecture,
     pub(crate) locale: String,
 }
@@ -82,12 +85,14 @@ pub(crate) fn normalize_name(value: &str) -> NormalizedName {
     if sap_package().is_match(&name).unwrap_or(false) {
         return NormalizedName {
             name: fold_case(&name),
+            qualified_name: fold_case(&name),
             architecture: Architecture::Unknown,
             locale: String::new(),
         };
     }
 
     let architecture = remove_architecture(&mut name);
+    let qualified_name = fold_case(&non_letters_and_digits().replace_all(&name, ""));
     let locale = remove_locale(&mut name);
 
     // Preserve KB numbers from within parens before the bracket strippers
@@ -105,6 +110,7 @@ pub(crate) fn normalize_name(value: &str) -> NormalizedName {
 
     NormalizedName {
         name: fold_case(&name),
+        qualified_name,
         architecture,
         locale: locale.to_lowercase(),
     }
