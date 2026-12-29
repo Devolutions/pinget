@@ -15083,11 +15083,16 @@ fn try_uninstall_arp(installed: &ListMatch, request: &UninstallRequest) -> Resul
             } else {
                 KEY_WOW64_64KEY
             };
-            let Ok(subkey) = root.open_subkey_with_flags(&candidate.key_path, KEY_READ | view) else {
+            let Some((parent_path, subkey_name)) = candidate.key_path.rsplit_once('\\') else {
                 continue;
             };
-            let subkey_name = candidate.key_path.rsplit('\\').next().unwrap_or_default();
-            return run_arp_uninstall_entry(installed, request, subkey_name, &subkey).map(Some);
+            let Ok(parent) = root.open_subkey_with_flags(parent_path, KEY_READ | view) else {
+                continue;
+            };
+            let Ok(subkey) = parent.open_subkey(subkey_name) else {
+                continue;
+            };
+            return run_arp_uninstall_entry(installed, request, subkey_name, &subkey, &parent, subkey_name).map(Some);
         }
         return Ok(None);
     }
@@ -15116,7 +15121,8 @@ fn try_uninstall_arp(installed: &ListMatch, request: &UninstallRequest) -> Resul
                             continue;
                         }
 
-                        return run_arp_uninstall_entry(installed, request, &subkey_name, &subkey).map(Some);
+                        return run_arp_uninstall_entry(installed, request, &subkey_name, &subkey, &key, &subkey_name)
+                            .map(Some);
                     }
                 }
             }
@@ -15132,6 +15138,8 @@ fn run_arp_uninstall_entry(
     request: &UninstallRequest,
     subkey_name: &str,
     subkey: &RegKey,
+    root: &RegKey,
+    key_path: &str,
 ) -> Result<i32> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -15153,7 +15161,7 @@ fn run_arp_uninstall_entry(
     if is_winget_uninstall_command(&uninstall_cmd)
         && let Some(exit_code) = try_uninstall_via_winget(installed, request)?
     {
-        return Ok(exit_code);
+        return verify_arp_uninstall_exit(installed, root, key_path, exit_code);
     }
 
     let log_path = request.log_path.as_ref().map(|value| value.display().to_string());
@@ -15169,7 +15177,31 @@ fn run_arp_uninstall_entry(
     let mut cmd = Command::new(system_tool_path(CMD_EXE)?);
     cmd.raw_arg(cmd_uninstall_arguments(&uninstall_line));
     let status = cmd.status().context("failed to run uninstaller")?;
-    Ok(status.code().unwrap_or(-1))
+    verify_arp_uninstall_exit(installed, root, key_path, status.code().unwrap_or(-1))
+}
+
+#[cfg(windows)]
+fn verify_arp_uninstall_exit(installed: &ListMatch, root: &RegKey, key_path: &str, exit_code: i32) -> Result<i32> {
+    if exit_code == 0 {
+        let start = Instant::now();
+        loop {
+            match root.open_subkey(key_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error).context("Could not verify uninstall registration removal"),
+                Ok(_) => {}
+            }
+            if start.elapsed() >= StdDuration::from_secs(30) {
+                bail!(
+                    "Uninstaller exited with code 0, but '{}' ({}) remains registered at '{}' after 30 seconds. Removal could not be confirmed.",
+                    installed.name,
+                    installed.local_id,
+                    key_path
+                );
+            }
+            std::thread::sleep(StdDuration::from_millis(250));
+        }
+    }
+    Ok(exit_code)
 }
 
 #[cfg(windows)]

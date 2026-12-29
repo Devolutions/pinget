@@ -409,4 +409,61 @@ public class Wave1DefectTests
         Assert.True(payloadKept, "--preserve must keep the package files");
         Assert.False(keyStillExists, "--preserve must still remove the ARP entry");
     }
+
+    [SkippableTheory]
+    [InlineData("X64", 0, false)]
+    [InlineData("X64", 0, true)]
+    [InlineData("X86", 0, true)]
+    [InlineData("X64", 3010, false)]
+    [InlineData("X64", 1641, false)]
+    [InlineData("X64", 5, false)]
+    [SupportedOSPlatform("windows")]
+    public void ExeUninstall_ConfirmsSelectedRegistrationRemoval(string architecture, int code, bool remove)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows());
+        var unique = $"PingetUninstall_{Guid.NewGuid():N}";
+        var root = @"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+        var wowRoot = @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+        var path = $@"{(architecture == "X86" ? wowRoot : root)}\{unique}";
+        var otherPath = $@"{(architecture == "X86" ? root : wowRoot)}\{unique}";
+        using (var key = Registry.CurrentUser.CreateSubKey(path))
+        {
+            key.SetValue("DisplayName", unique);
+            key.SetValue("QuietUninstallString", $"cmd.exe /d /c exit {code}");
+        }
+        using (var other = Registry.CurrentUser.CreateSubKey(otherPath))
+            other.SetValue("DisplayName", unique);
+
+        Task? cleanup = null;
+        try
+        {
+            if (remove)
+                cleanup = Task.Run(() =>
+                {
+                    Thread.Sleep(2000);
+                    Registry.CurrentUser.DeleteSubKeyTree(path, throwOnMissingSubKey: false);
+                });
+            var installed = Match(unique, $@"ARP\User\{architecture}\{unique}");
+            var request = new UninstallRequest { Query = new PackageQuery(), Mode = InstallerMode.Silent };
+            if (code == 0 && remove is false)
+            {
+                var error = Assert.Throws<InvalidOperationException>(() => InstallerDispatch.Uninstall(installed, request, []));
+                Assert.Contains("remains registered", error.Message);
+            }
+            else
+            {
+                Assert.Equal(code, InstallerDispatch.Uninstall(installed, request, []));
+                using var remaining = Registry.CurrentUser.OpenSubKey(path);
+                Assert.Equal(remove is false, remaining is not null);
+            }
+            using var untouched = Registry.CurrentUser.OpenSubKey(otherPath);
+            Assert.NotNull(untouched);
+        }
+        finally
+        {
+            cleanup?.GetAwaiter().GetResult();
+            Registry.CurrentUser.DeleteSubKeyTree(path, throwOnMissingSubKey: false);
+            Registry.CurrentUser.DeleteSubKeyTree(otherPath, throwOnMissingSubKey: false);
+        }
+    }
 }
