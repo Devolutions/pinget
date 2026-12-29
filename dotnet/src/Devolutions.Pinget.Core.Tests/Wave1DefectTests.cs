@@ -217,6 +217,39 @@ public class Wave1DefectTests
             InstallerDispatch.BuildCmdUninstallArguments("\"C:\\Program Files (x86)\\Tool\\unins000.exe\" /SILENT"));
     }
 
+    [SkippableFact]
+    public void BuildCmdUninstallArguments_ResolvesOnlyAnUnambiguousExistingExecutable()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows());
+        var directory = Path.Combine(Path.GetTempPath(), $"pinget uninstall {Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var executable = Path.Combine(directory, "uninstall.EXE");
+            File.WriteAllText(executable, "");
+            const string arguments = "  /S\t /LOG=\"C:\\logs with spaces\\uninstall.exe\"";
+            Assert.Equal($"/D /S /C \"  \"{executable}\"{arguments}\"",
+                InstallerDispatch.BuildCmdUninstallArguments($"  {executable}{arguments}"));
+            Assert.Equal($"/D /S /C \"\"{executable}\"{arguments}\"",
+                InstallerDispatch.BuildCmdUninstallArguments($"\"{executable}\"{arguments}"));
+            File.Delete(executable);
+            Assert.Throws<InvalidOperationException>(() => InstallerDispatch.BuildCmdUninstallArguments(executable));
+            Directory.CreateDirectory(executable);
+            var nested = Path.Combine(executable, "another.exe");
+            File.WriteAllText(nested, "");
+            Assert.Equal($"/D /S /C \"\"{nested}\" /S\"", InstallerDispatch.BuildCmdUninstallArguments($"{nested} /S"));
+            var ambiguous = executable + " another.exe";
+            Directory.Delete(executable, true);
+            File.WriteAllText(executable, "");
+            File.WriteAllText(ambiguous, "");
+            Assert.Throws<InvalidOperationException>(() => InstallerDispatch.BuildCmdUninstallArguments(ambiguous));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
     // ── D6: --all-versions keeps the first failure ──
 
     [Fact]

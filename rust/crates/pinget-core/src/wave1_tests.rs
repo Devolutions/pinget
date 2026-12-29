@@ -291,9 +291,47 @@ fn installer_download_file_name_validates_rename() {
 #[test]
 fn cmd_uninstall_arguments_wrap_line_for_cmd_s_switch() {
     assert_eq!(
-        cmd_uninstall_arguments(r#""C:\Program Files (x86)\Tool\unins000.exe" /SILENT"#),
+        cmd_uninstall_arguments(r#""C:\Program Files (x86)\Tool\unins000.exe" /SILENT"#).expect("quoted command"),
         r#"/D /S /C ""C:\Program Files (x86)\Tool\unins000.exe" /SILENT""#
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn cmd_uninstall_arguments_resolves_only_an_unambiguous_existing_executable() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!("pinget uninstall {unique}"));
+    fs::create_dir_all(&directory).expect("create test directory");
+    let executable = directory.join("uninstall.EXE");
+    fs::write(&executable, "").expect("create executable");
+    let executable = executable.display().to_string();
+    let arguments = "  /S\t /LOG=\"C:\\logs with spaces\\uninstall.exe\"";
+    assert_eq!(
+        cmd_uninstall_arguments(&format!("  {executable}{arguments}")).expect("unquoted command"),
+        format!("/D /S /C \"  \"{executable}\"{arguments}\"")
+    );
+    assert_eq!(
+        cmd_uninstall_arguments(&format!("\"{executable}\"{arguments}")).expect("quoted command"),
+        format!("/D /S /C \"\"{executable}\"{arguments}\"")
+    );
+    fs::remove_file(&executable).expect("remove executable");
+    assert!(cmd_uninstall_arguments(&executable).is_err());
+    fs::create_dir(&executable).expect("create exe directory");
+    let nested = Path::new(&executable).join("another.exe");
+    fs::write(&nested, "").expect("create nested executable");
+    assert_eq!(
+        cmd_uninstall_arguments(&format!("{} /S", nested.display())).expect("nested command"),
+        format!("/D /S /C \"\"{}\" /S\"", nested.display())
+    );
+    fs::remove_dir_all(&executable).expect("remove exe directory");
+    fs::write(&executable, "").expect("create first executable");
+    let ambiguous = format!("{executable} another.exe");
+    fs::write(&ambiguous, "").expect("create second executable");
+    assert!(cmd_uninstall_arguments(&ambiguous).is_err());
+    fs::remove_dir_all(directory).expect("remove test directory");
 }
 
 // ── D6: --all-versions keeps the first failure ──
