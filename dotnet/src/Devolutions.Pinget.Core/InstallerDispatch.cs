@@ -306,7 +306,7 @@ internal static class InstallerDispatch
                 using var entry = candidateBase.OpenSubKey(candidate.KeyPath);
                 if (entry is null) continue;
 
-                exitCode = RunArpUninstallEntry(installed, request, candidate.KeyPath[(candidate.KeyPath.LastIndexOf('\\') + 1)..], entry);
+                exitCode = RunArpUninstallEntry(installed, request, candidate.KeyPath[(candidate.KeyPath.LastIndexOf('\\') + 1)..], entry, candidateBase, candidate.KeyPath);
                 return true;
             }
 
@@ -344,7 +344,7 @@ internal static class InstallerDispatch
                     if (!RegistryEntryMatchesInstalledPackage(subkeyName, displayName, productCode, installed))
                         continue;
 
-                    exitCode = RunArpUninstallEntry(installed, request, subkeyName, subkey);
+                    exitCode = RunArpUninstallEntry(installed, request, subkeyName, subkey, baseKey, $@"{arpPath}\{subkeyName}");
                     return true;
                 }
             }
@@ -354,7 +354,8 @@ internal static class InstallerDispatch
     }
 
     [SupportedOSPlatform("windows")]
-    private static int RunArpUninstallEntry(ListMatch installed, UninstallRequest request, string subkeyName, Microsoft.Win32.RegistryKey subkey)
+    private static int RunArpUninstallEntry(ListMatch installed, UninstallRequest request, string subkeyName, Microsoft.Win32.RegistryKey subkey,
+        Microsoft.Win32.RegistryKey baseKey, string keyPath)
     {
         var productCode = subkey.GetValue("ProductCode") as string;
         if (IsMsiArpEntry(subkey.GetValue("WindowsInstaller")) &&
@@ -374,6 +375,19 @@ internal static class InstallerDispatch
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start uninstaller");
         proc.WaitForExit();
+        if (proc.ExitCode == 0)
+        {
+            var elapsed = Stopwatch.StartNew();
+            while (true)
+            {
+                using var remaining = baseKey.OpenSubKey(keyPath);
+                if (remaining is null)
+                    break;
+                if (elapsed.Elapsed >= TimeSpan.FromSeconds(30))
+                    throw new InvalidOperationException($"Uninstaller exited with code 0, but '{installed.Name}' remains registered at '{baseKey.Name}\\{keyPath}' after 30 seconds. Removal could not be confirmed.");
+                Thread.Sleep(250);
+            }
+        }
         return proc.ExitCode;
     }
 

@@ -515,3 +515,76 @@ fn portable_uninstall_preserve_keeps_files_but_removes_arp_entry() {
     assert!(payload_kept, "--preserve must keep the package files");
     assert!(!key_still_exists, "--preserve must still remove the ARP entry");
 }
+
+#[cfg(windows)]
+#[test]
+fn exe_uninstall_confirms_selected_registration_removal() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    for (architecture, code, remove) in [
+        ("X64", 0, false),
+        ("X64", 0, true),
+        ("X86", 0, true),
+        ("X64", 3010, false),
+        ("X64", 1641, false),
+        ("X64", 5, false),
+    ] {
+        let unique = format!(
+            "PingetUninstall_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).expect("time").as_nanos()
+        );
+        let root = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+        let wow_root = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+        let (target, other) = if architecture == "X86" {
+            (wow_root, root)
+        } else {
+            (root, wow_root)
+        };
+        let path = format!(r"{target}\{unique}");
+        let other_path = format!(r"{other}\{unique}");
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu.create_subkey(&path).expect("create target");
+        key.set_value("DisplayName", &unique).expect("display name");
+        key.set_value("QuietUninstallString", &format!("cmd.exe /d /c exit {code}"))
+            .expect("uninstall command");
+        drop(key);
+        let (other_key, _) = hkcu.create_subkey(&other_path).expect("create other view");
+        other_key.set_value("DisplayName", &unique).expect("other display name");
+        drop(other_key);
+
+        let cleanup = remove.then(|| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                RegKey::predef(HKEY_CURRENT_USER)
+                    .delete_subkey_all(path)
+                    .expect("delayed removal");
+            })
+        });
+        let installed = list_match(&unique, &format!(r"ARP\User\{architecture}\{unique}"));
+        let mut request = UninstallRequest::new(PackageQuery::default());
+        request.mode = InstallerMode::Silent;
+        let result = uninstall_package(&installed, &request, &mut Vec::new());
+        let remaining = hkcu.open_subkey(&path).is_ok();
+        let untouched = hkcu.open_subkey(&other_path).is_ok();
+        if let Some(cleanup) = cleanup {
+            cleanup.join().expect("cleanup thread");
+        }
+        let _ = hkcu.delete_subkey_all(path);
+        let _ = hkcu.delete_subkey_all(other_path);
+
+        if code == 0 && !remove {
+            assert!(
+                result
+                    .expect_err("registration remains")
+                    .to_string()
+                    .contains("remains registered")
+            );
+        } else {
+            assert_eq!(result.expect("uninstall"), code);
+            assert_eq!(remaining, !remove);
+        }
+        assert!(untouched, "another registry view must not affect verification");
+    }
+}
