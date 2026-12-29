@@ -273,7 +273,47 @@ internal static class InstallerDispatch
     /// quotes so the command's own quoting (and characters like parentheses) survive; <c>/D</c> skips
     /// AutoRun commands.
     /// </summary>
-    internal static string BuildCmdUninstallArguments(string uninstallLine) => $"/D /S /C \"{uninstallLine}\"";
+    internal static string BuildCmdUninstallArguments(string uninstallLine)
+    {
+        var command = uninstallLine.TrimStart();
+        var absolute = command.StartsWith(@"\\", StringComparison.Ordinal) ||
+            (command.Length >= 3 && char.IsAsciiLetter(command[0]) && command[1] == ':' && command[2] == '\\');
+        if (absolute)
+        {
+            var executableEnd = -1;
+            var hasSpacedPath = false;
+            for (var i = 0; i + 4 <= command.Length && command[i] != '"'; i++)
+            {
+                if (!command.AsSpan(i, 4).Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+                    (i + 4 < command.Length && !char.IsWhiteSpace(command[i + 4])))
+                    continue;
+
+                var end = i + 4;
+                if (!hasSpacedPath && !command[..end].Any(char.IsWhiteSpace))
+                    break;
+
+                hasSpacedPath = true;
+                if (!File.Exists(command[..end]))
+                    continue;
+
+                if (executableEnd >= 0)
+                    throw new InvalidOperationException("Ambiguous unquoted uninstall executable path");
+
+                executableEnd = end;
+            }
+
+            if (hasSpacedPath)
+            {
+                if (executableEnd < 0)
+                    throw new InvalidOperationException("Unquoted uninstall executable path was not found");
+
+                var leading = uninstallLine.Length - command.Length;
+                uninstallLine = $"{uninstallLine[..leading]}\"{command[..executableEnd]}\"{command[executableEnd..]}";
+            }
+        }
+
+        return $"/D /S /C \"{uninstallLine}\"";
+    }
 
     /// <summary>
     /// The ARP command to run and whether it is the QuietUninstallString. Like WinGet's GetUninstallInfo,

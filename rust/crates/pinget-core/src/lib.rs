@@ -15042,8 +15042,50 @@ fn arp_uninstall_key_candidates(local_id: &str) -> Option<Vec<ArpUninstallKeyCan
 /// strips only the outer quotes so the command's own quoting (and characters
 /// like parentheses) survive; `/D` skips AutoRun commands.
 #[cfg(any(windows, test))]
-fn cmd_uninstall_arguments(uninstall_line: &str) -> String {
-    format!("/D /S /C \"{uninstall_line}\"")
+fn cmd_uninstall_arguments(uninstall_line: &str) -> Result<String> {
+    let command = uninstall_line.trim_start();
+    let bytes = command.as_bytes();
+    let absolute = command.starts_with(r"\\")
+        || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\');
+    if absolute {
+        let mut executable_end = None;
+        let mut has_spaced_path = false;
+        for (i, ch) in command.char_indices() {
+            if ch == '"' {
+                break;
+            }
+            if !bytes
+                .get(i..i + 4)
+                .is_some_and(|value| value.eq_ignore_ascii_case(b".exe"))
+                || command[i + 4..]
+                    .chars()
+                    .next()
+                    .is_some_and(|value| !value.is_whitespace())
+            {
+                continue;
+            }
+            let end = i + 4;
+            if !has_spaced_path && !command[..end].contains(char::is_whitespace) {
+                break;
+            }
+            has_spaced_path = true;
+            if !Path::new(&command[..end]).is_file() {
+                continue;
+            }
+            anyhow::ensure!(executable_end.is_none(), "Ambiguous unquoted uninstall executable path");
+            executable_end = Some(end);
+        }
+        if has_spaced_path {
+            let end = executable_end.context("Unquoted uninstall executable path was not found")?;
+            let leading = &uninstall_line[..uninstall_line.len() - command.len()];
+            return Ok(format!(
+                "/D /S /C \"{leading}\"{}\"{}\"",
+                &command[..end],
+                &command[end..]
+            ));
+        }
+    }
+    Ok(format!("/D /S /C \"{uninstall_line}\""))
 }
 
 /// The ARP command to run and whether it is the `QuietUninstallString`. Like WinGet's
@@ -15167,7 +15209,7 @@ fn run_arp_uninstall_entry(
     // `raw_arg` bypasses Rust's automatic quoting so cmd receives the literal
     // command line (see `cmd_uninstall_arguments`).
     let mut cmd = Command::new(system_tool_path(CMD_EXE)?);
-    cmd.raw_arg(cmd_uninstall_arguments(&uninstall_line));
+    cmd.raw_arg(cmd_uninstall_arguments(&uninstall_line)?);
     let status = cmd.status().context("failed to run uninstaller")?;
     Ok(status.code().unwrap_or(-1))
 }
